@@ -1,13 +1,16 @@
-"""ORIEON evaluation — GRN-MLP Ensemble project.
+"""ORIEON evaluation — Hybrid GRN-MLP project.
 
 Metrics are always computed from the saved prediction arrays
-(results/<exp>/<ModelName>_test_predictions.csv), inverse-transformed back to
-the original price scale.
+(results/<exp>/<ModelName>_test_predictions.csv), on the original price scale.
+
+Metrics: MAE, MSE, RMSE, R^2, MAPE, DirAcc (directional accuracy), plus a
+Diebold–Mariano test of every model against the proposed hybrid
+(p < 0.05 = the difference is statistically significant).
 """
 
 from __future__ import annotations
 
-import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -17,12 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = ROOT / "results"
 
 # Fixed protocol order for all results tables (comparison asaan ho).
-MODEL_ORDER = ["LSTM", "LightGBM", "RandomForest", "MLP", "GRN",
-               "Ensemble-GRN-MLP"]
+MODEL_ORDER = ["LSTM", "LightGBM", "RandomForest", "ARIMA", "MLP", "GRN",
+               "Hybrid-GRN-LSTM", "Hybrid-GRN-MLP"]
+
+PROPOSED = "Hybrid-GRN-MLP"
 
 
 def compute_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
-    """MAE, MSE, RMSE, R^2, MAPE (division-by-zero guarded), n."""
+    """MAE, MSE, RMSE, R^2, MAPE (division-by-zero guarded), DirAcc, n."""
     actual = np.asarray(actual, dtype=float)
     predicted = np.asarray(predicted, dtype=float)
     err = predicted - actual
@@ -32,10 +37,32 @@ def compute_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
     ss_res = float(np.sum(err ** 2))
     ss_tot = float(np.sum((actual - actual.mean()) ** 2))
     r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
-    nz = actual != 0  # guard against division by zero
-    mape = float(np.mean(np.abs(err[nz] / actual[nz])) * 100.0) if nz.any() else float("nan")
+    nz = np.abs(actual) > 1e-12
+    mape = float(np.mean(np.abs(err[nz] / actual[nz])) * 100) if nz.any() else float("nan")
+    # Directional accuracy: did the model get the day-over-day move right?
+    if len(actual) > 1:
+        prev = actual[:-1]
+        da = float(np.mean(np.sign(predicted[1:] - prev)
+                           == np.sign(actual[1:] - prev)) * 100)
+    else:
+        da = float("nan")
     return {"MAE": mae, "MSE": mse, "RMSE": rmse, "R2": r2, "MAPE": mape,
-            "n": int(len(actual))}
+            "DirAcc": da, "n": int(len(actual))}
+
+
+def dm_pvalue(actual: np.ndarray, pred_a: np.ndarray, pred_b: np.ndarray) -> float:
+    """Diebold–Mariano test on squared errors (two-sided, normal approx).
+    Returns the p-value; NaN when predictions are identical."""
+    d = (actual - pred_a) ** 2 - (actual - pred_b) ** 2
+    d = d[np.isfinite(d)]
+    n = len(d)
+    if n < 3:
+        return float("nan")
+    sd = float(d.std(ddof=1))
+    if sd == 0:
+        return float("nan")
+    dm = float(d.mean() / (sd / math.sqrt(n)))
+    return 2.0 * (1.0 - 0.5 * (1.0 + math.erf(abs(dm) / math.sqrt(2.0))))
 
 
 def save_predictions(name: str, dates, actual, predicted,
@@ -64,12 +91,30 @@ def load_saved_metrics(results_dir: Path = RESULTS_DIR) -> dict:
     return metrics
 
 
+def _dm_vs_proposed(results_dir: Path) -> dict:
+    """DM p-value of every model vs the proposed hybrid (saved arrays)."""
+    ref = results_dir / f"{PROPOSED}_test_predictions.csv"
+    if not ref.exists():
+        return {}
+    rp = pd.read_csv(ref)
+    out = {}
+    for csv in sorted(results_dir.glob("*_test_predictions.csv")):
+        name = csv.name.replace("_test_predictions.csv", "")
+        if name == PROPOSED:
+            continue
+        df = pd.read_csv(csv)
+        out[name] = dm_pvalue(df["actual"].values, df["predicted"].values,
+                              rp["predicted"].values)
+    return out
+
+
 def summarize(records: list[dict], results_dir: Path = RESULTS_DIR) -> pd.DataFrame:
     """Combined results table in the fixed protocol MODEL_ORDER, with
-    parameter counts and training seconds. `records` carry
-    name/n_params/train_seconds; metrics are recomputed from the saved
-    prediction files."""
+    parameter counts, training seconds and the DM p-value vs the proposed
+    hybrid. `records` carry name/n_params/train_seconds; metrics are
+    recomputed from the saved prediction files."""
     metrics = load_saved_metrics(results_dir)
+    dm = _dm_vs_proposed(results_dir)
     rows = []
     for rec in records:
         ts = rec.get("train_seconds")
@@ -78,6 +123,8 @@ def summarize(records: list[dict], results_dir: Path = RESULTS_DIR) -> pd.DataFr
                "n_params": rec.get("n_params"),
                "train_seconds": ts}
         row.update(metrics[rec["name"]])
+        p = dm.get(rec["name"])
+        row["DM_p_vs_hybrid"] = round(p, 4) if p is not None and math.isfinite(p) else None
         rows.append(row)
     table = pd.DataFrame(rows)
     order = {m: i for i, m in enumerate(MODEL_ORDER)}

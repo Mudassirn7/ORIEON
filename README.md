@@ -67,39 +67,53 @@ Implementation: `src/models.py` (`GLU`, `GRNBlock`, `GRNMLPEnsemble`).
 1. Long Short-Term Memory (LSTM)
 2. LightGBM (LGBM)
 3. Random Forest (RF)
-4. Multi-Layer Perceptron (MLP)
-5. Gated Residual Network (GRN) — standalone, the ensemble's dynamic branch alone
+4. ARIMA (rolling one-step-ahead, order by AIC on training rows only)
+5. Multi-Layer Perceptron (MLP)
+6. Gated Residual Network (GRN) — standalone
 
-Proposed: **Ensemble-GRN-MLP** (GRN + MLP with dynamic gated blending).
+Proposed hybrids: **Hybrid-GRN-MLP** (GRN + MLP, learned gate) and
+**Hybrid-GRN-LSTM** (GRN + LSTM, learned gate).
+
+## Feature Engineering (lags)
+
+- Stationary inputs: log-returns for gold, DXY, silver, crude oil and S&P 500;
+  daily changes for UST10Y and VIX; the 8 sentiment features are used as-is.
+- Every variable gets lags 1, 2, 3, 5, 10 and 20 days, built with `shift()`
+  (past data only — no leakage); rows with missing lag values are dropped.
+- Target: the **next-day gold log-return** (stationary, like the inputs).
+  Each predicted return is converted back to a price with today's close
+  (`price = Close_t · exp(r)`); **all metrics are computed on the price
+  scale**. All models read the same lagged feature table, the same
+  train/validation/test rows and the same scalers.
 
 ## Ablation Study Design (4 Experiments)
 
-| Experiment | Features used | Count |
+| Experiment | Variables | Lag columns |
 |---|---|---|
-| **Exp1 — Price Only** | Gold_Close | 1 |
-| **Exp2 — Macro** | Gold_Close + 6 macro indicators | 7 |
-| **Exp3 — Sentiment** | Gold_Close + 8 sentiment features | 9 |
-| **Exp4 — All** | full feature set | 15 |
+| **E1 — Price Only** | gold | 6 |
+| **E2 — Macro** | gold + 6 macro | 42 |
+| **E3 — Sentiment** | gold + 8 sentiment | 54 |
+| **E4 — All** | all 15 variables | 90 |
 
-The error reduction (RMSE, MAE, MAPE) between **Exp2 (Macro)** and
-**Exp4 (All)** directly quantifies the contribution of multi-dimensional
+The error reduction (RMSE, MAE, MAPE) between **E2 (Macro)** and
+**E4 (All)** directly quantifies the contribution of multi-dimensional
 sentiment dynamics.
 
 ## Evaluation Metrics
 
-RMSE, MAE, MAPE, and R² — always computed on the **price scale** from saved
-prediction arrays.
+RMSE, MAE, MAPE, R² and directional accuracy — always computed on the
+**price scale** from saved prediction arrays — plus a **Diebold–Mariano test**
+of every model against the proposed hybrid (p < 0.05 = significant).
 
 ## Methodological notes (leakage control)
 
-- Models predict the **next-day log-return**; predictions are converted back
-  to price (`Close_t * exp(r)`) before metrics — this keeps the regression
-  target stationary while metrics stay interpretable.
+- Models predict the **next-day log-return** from stationary, lagged
+  inputs (log-returns / daily changes / sentiment scores, lags 1–20 days);
+  predictions are converted back to prices for evaluation.
 - Scalers are fit on **training rows only**; the split is chronological 80/20,
-  never shuffled.
-- Neural models use **validation-based early stopping** (last 15% of train
-  windows, patience 10, max 100 epochs); test data is never used for any
-  selection.
+  never shuffled; the last 15% of training rows form a validation set.
+- Neural models use **validation-based early stopping** (patience 10, max 100
+  epochs); test data is never used for any selection.
 
 ## Repository layout
 

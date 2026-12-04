@@ -1,14 +1,15 @@
-"""ORIEON — one command runs the full GRN-MLP Ensemble study:
+"""ORIEON — one command runs the full Hybrid GRN-MLP study:
 
-    data preparation -> 4 ablation experiments x 5 models -> metrics -> figures
+    data preparation -> 4 ablation experiments x 8 models -> metrics -> figures
 
-Experiments (Ablation Study Design):
-    Exp1_Price     — Gold_Close only            (1 feature)
-    Exp2_Macro     — Gold_Close + 6 macro       (7 features)
-    Exp3_Sentiment — Gold_Close + 8 sentiment   (9 features)
-    Exp4_All       — full feature set          (15 features)
+Experiments (Ablation Study Design; each variable expands to 6 lag columns):
+    E1_Price     — gold only                  (1 variable  -> 6 lag columns)
+    E2_Macro     — gold + 6 macro             (7 variables -> 42 columns)
+    E3_Sentiment — gold + 8 sentiment         (9 variables -> 54 columns)
+    E4_All       — all 15 variables           (15 variables -> 90 columns)
 
-Models: RandomForest, LightGBM, MLP, LSTM (benchmarks) + GRN-MLP (proposed).
+Models: LSTM, LightGBM, RandomForest, ARIMA, MLP, GRN (benchmarks)
+        + Hybrid-GRN-LSTM, Hybrid-GRN-MLP (proposed hybrids, learned gate).
 
 Usage:
     python run_all.py
@@ -18,8 +19,8 @@ Data files must be placed in data/ first:
     data/news_with_scores.csv
 
 Outputs:
-    results/results_all_experiments.csv   <- single experiment-wise table
-    results/<exp>/test_results.csv        <- per-experiment table
+    results/results_all_experiments.csv   <- single experiment-wise wide table
+    results/<exp>/test_results.csv        <- per-experiment table (with DM test)
     results/<exp>/*_test_predictions.csv  <- saved predictions
     figures/                              <- all plots (see src/make_figures.py)
 """
@@ -71,7 +72,7 @@ def main() -> None:
 
     # --- Single wide summary CSV: rows = models (fixed protocol order),
     #     column blocks = one metrics group per experiment. Comparison easy.
-    METRICS = ["MAE", "MSE", "RMSE", "R2", "MAPE"]
+    METRICS = ["MAE", "MSE", "RMSE", "R2", "MAPE", "DirAcc", "DM_p_vs_hybrid"]
     wide = pd.DataFrame({"Model": evaluate.MODEL_ORDER})
     for exp_name, table in zip(prepare_data.EXPERIMENTS, tables):
         t = table.set_index("Model")

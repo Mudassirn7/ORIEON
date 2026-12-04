@@ -1,16 +1,25 @@
-"""ORIEON training — GRN-MLP Ensemble project.
+"""ORIEON training — Hybrid GRN-MLP project (same environment for all models).
 
 Models per experiment:
-  Benchmarks : RandomForest, LightGBM, MLP, LSTM
-  Proposed   : GRN-MLP (Gated Residual Network + MLP, gated blending)
+  Benchmarks : LSTM, LightGBM, RandomForest, ARIMA, MLP, GRN
+  Hybrids    : Hybrid-GRN-LSTM, Hybrid-GRN-MLP (proposed; learned gate)
 
-Global training settings for all neural models (protocol, do not change):
-  seed = 42 everywhere (Python, NumPy, PyTorch)
-  lookback window = 20 days, batch size = 64, max 100 epochs
-  early stopping on validation MSE (last 15% of train windows, patience 10);
-  the best-validation-epoch model is used and saved
-  optimizer AdamW (weight_decay = 1e-5), MSE loss on the scaled target
-  gradient-norm clipping at 1.0, torch.set_num_threads(4)
+Same environment for all models:
+  - every model gets the SAME lagged feature table (ARIMA uses the price
+    series only, as its design requires)
+  - same train / validation / test rows (chronological 80/20; the last 15%
+    of the training rows form the validation set)
+  - same scaler (fit on training rows only) and the same target:
+    the next-day gold log-return. Predicted returns are converted back to
+    prices with today's close (price = Close_t * exp(r)); all metrics are
+    computed on the price scale.
+  - no extra tuning for any single model
+
+Neural protocol (do not change):
+  seed = 42, batch size = 64, max 100 epochs
+  early stopping on validation MSE (patience 10); best-validation-epoch
+  weights are restored and saved
+  optimizer AdamW (weight_decay = 1e-5), MSE loss, grad-norm clip 1.0
 
 Device: uses CUDA when available, otherwise CPU.
 """
@@ -18,7 +27,7 @@ Device: uses CUDA when available, otherwise CPU.
 from __future__ import annotations
 
 import json
-import os
+import math
 import random
 import time
 from pathlib import Path
@@ -31,14 +40,14 @@ from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 from . import evaluate
-from .models import (LSTMModel, MLP, GRNModel, GRNMLPEnsemble,
-                     count_parameters, LOOKBACK)
-from .prepare_data import PRICE_TARGET, TARGET, split_indices
+from .models import (LSTMModel, MLP, GRNModel, HybridGRNMLP, HybridGRNLSTM,
+                     count_parameters, N_LAGS)
+from .prepare_data import PRICE_TARGET, RET_TARGET, lag_columns, split_indices
 
 SEED = 42
 EPOCHS = 100        # max epochs (early stopping decides the real stop)
 PATIENCE = 10       # early-stopping patience on validation MSE
-VAL_FRACTION = 0.15  # last 15% of train windows = validation (time order)
+VAL_FRACTION = 0.15  # last 15% of train rows = validation (time order)
 BATCH_SIZE = 64
 WEIGHT_DECAY = 1e-5
 CLIP_NORM = 1.0
@@ -60,54 +69,38 @@ def set_seed(seed: int = SEED) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Scaling and windowing
+# Scaling (train rows only) and the shared row split
 # ---------------------------------------------------------------------------
 def scale_data(df: pd.DataFrame, features: list[str]):
-    """Fit a StandardScaler for inputs and a separate one for the target on
-    TRAINING rows only; transform both splits."""
+    """Fit a StandardScaler for inputs and a separate one for the log-return
+    target on TRAINING rows only; transform the full table."""
     n_train, _ = split_indices(df)
     x_scaler = StandardScaler().fit(df[features].iloc[:n_train])
-    y_scaler = StandardScaler().fit(df[[TARGET]].iloc[:n_train])
+    y_scaler = StandardScaler().fit(df[[RET_TARGET]].iloc[:n_train])
     X = x_scaler.transform(df[features]).astype(np.float32)
-    y = y_scaler.transform(df[[TARGET]]).astype(np.float32).ravel()
+    y = y_scaler.transform(df[[RET_TARGET]]).astype(np.float32).ravel()
     return X, y, x_scaler, y_scaler, n_train
 
 
-def make_windows(X: np.ndarray, y: np.ndarray, n_train: int,
-                 lookback: int = LOOKBACK):
-    """Window of `lookback` days ending at day i predicts y[i].
-    Train samples: i in [lookback-1, n_train). Test samples: i in [n_train, N).
-    Test windows may include training-day features as context; rows are never
-    shuffled across the split."""
-    def build(idx):
-        xs = np.stack([X[i - lookback + 1: i + 1] for i in idx])
-        return xs, y[idx]
-
-    train_idx = np.arange(lookback - 1, n_train)
-    test_idx = np.arange(n_train, len(X))
-    Xtr, ytr = build(train_idx)
-    Xte, yte = build(test_idx)
-    return Xtr, ytr, Xte, yte
+def fit_split(n_train: int) -> int:
+    """End index of the fit part: first 85% of the training rows."""
+    return int(n_train * (1 - VAL_FRACTION))
 
 
 # ---------------------------------------------------------------------------
 # Shared neural training loop (validation-based early stopping)
 # ---------------------------------------------------------------------------
-def train_torch(name: str, model: torch.nn.Module, Xtr, ytr, lr: float,
-                results_dir: Path = RESULTS_DIR, epochs: int = EPOCHS,
-                wd: float = WEIGHT_DECAY):
-    """AdamW (wd 1e-5), MSE on the scaled target, clip 1.0, up to `epochs`
-    epochs with early stopping on validation MSE (last 15% of the train
-    windows, patience 10). The best-validation-epoch weights are restored,
-    used, and saved — never the final epoch. Test data is never touched."""
+def train_torch(name: str, model: torch.nn.Module, Xfit, yfit, Xval, yval,
+                lr: float, results_dir: Path = RESULTS_DIR,
+                epochs: int = EPOCHS, wd: float = WEIGHT_DECAY):
+    """AdamW, MSE on the scaled price target, clip 1.0, up to `epochs` epochs
+    with early stopping on validation MSE (patience 10). The
+    best-validation-epoch weights are restored, used, and saved.
+    Test data is never touched."""
     set_seed()
     model = model.to(DEVICE)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     loss_fn = torch.nn.MSELoss()
-
-    n_fit = int(len(Xtr) * (1 - VAL_FRACTION))
-    Xfit, yfit = Xtr[:n_fit], ytr[:n_fit]
-    Xval, yval = Xtr[n_fit:], ytr[n_fit:]
 
     ds = TensorDataset(torch.from_numpy(Xfit), torch.from_numpy(yfit))
     gen = torch.Generator().manual_seed(SEED)
@@ -169,22 +162,25 @@ def predict_torch(model: torch.nn.Module, X: np.ndarray) -> np.ndarray:
     return np.concatenate(preds)
 
 
-def to_price(close_t, scaled_ret, y_scaler):
-    """scaled log-return -> next-day price = Close_t * exp(return)."""
-    ret = y_scaler.inverse_transform(np.asarray(scaled_ret).reshape(-1, 1)).ravel()
-    return close_t * np.exp(ret)
+def to_price(scaled_pred, y_scaler, close_today):
+    """scaled log-return prediction -> original USD price.
+
+    r = unscaled next-day log-return; price = Close_today * exp(r)."""
+    r = y_scaler.inverse_transform(
+        np.asarray(scaled_pred).reshape(-1, 1)).ravel()
+    return np.asarray(close_today, dtype=float) * np.exp(r)
 
 
-def _finish_neural(name, model, seconds, Xte, dates_te, close_te, actual_te,
-                   y_scaler, results_dir=RESULTS_DIR):
-    pred = to_price(close_te, predict_torch(model, Xte), y_scaler)
+def _finish_neural(name, model, seconds, Xte, dates_te, actual_te,
+                   y_scaler, close_te, results_dir=RESULTS_DIR):
+    pred = to_price(predict_torch(model, Xte), y_scaler, close_te)
     evaluate.save_predictions(name, dates_te, actual_te, pred, results_dir)
     return {"name": name, "n_params": count_parameters(model),
             "train_seconds": seconds}
 
 
 # ---------------------------------------------------------------------------
-# Model registry — 5 models (4 benchmarks + proposed GRN-MLP)
+# Model registry — 6 benchmarks + 2 hybrids
 # ---------------------------------------------------------------------------
 def tree_registry():
     """Tree benchmarks with the protocol hyperparameters."""
@@ -201,58 +197,110 @@ def tree_registry():
     }
 
 
-def neural_registry(n_features: int):
-    """Neural models: 3 benchmarks (MLP, LSTM, standalone GRN) + the
-    proposed Ensemble-GRN-MLP."""
+def neural_registry(n_vars: int):
+    """Neural models: LSTM, MLP, GRN benchmarks + the two hybrids."""
+    n_inputs = n_vars * N_LAGS
     return [
-        ("MLP", lambda: MLP(n_features=n_features)),
-        ("LSTM", lambda: LSTMModel(n_features=n_features)),
-        ("GRN", lambda: GRNModel(n_features=n_features)),
-        ("Ensemble-GRN-MLP", lambda: GRNMLPEnsemble(n_features=n_features)),
+        ("LSTM", lambda: LSTMModel(n_vars=n_vars)),
+        ("MLP", lambda: MLP(n_inputs=n_inputs)),
+        ("GRN", lambda: GRNModel(n_inputs=n_inputs)),
+        ("Hybrid-GRN-LSTM", lambda: HybridGRNLSTM(n_vars=n_vars)),
+        ("Hybrid-GRN-MLP", lambda: HybridGRNMLP(n_inputs=n_inputs)),
     ]
 
 
 # ---------------------------------------------------------------------------
-# One experiment = one feature set, all 5 models
+# ARIMA benchmark (univariate; rolling one-step-ahead, leakage-free)
 # ---------------------------------------------------------------------------
-def run_experiment(df: pd.DataFrame, features: list[str],
-                   results_dir: Path = RESULTS_DIR) -> pd.DataFrame:
-    """Train all models on the given feature set and write the metrics table."""
-    set_seed()
-    print(f"[train] torch {torch.__version__}  device={DEVICE}  "
-          f"features={len(features)}")
-    X, y, _, y_scaler, n_train = scale_data(df, features)
+def run_arima(df, n_train, n_fit, results_dir=RESULTS_DIR):
+    """ARIMA on log prices. Order (p,1,q) picked by AIC on the FIT rows only.
+    Rolling one-step-ahead forecasts over the test period: today's close is
+    appended (refit=False) only AFTER forecasting the next day."""
+    from statsmodels.tsa.arima.model import ARIMA
 
     dates_te = df["Date"].iloc[n_train:]
-    close_te = df["Gold_Close"].iloc[n_train:].values
     actual = df[PRICE_TARGET].iloc[n_train:].values
+    log_close = np.log(df["Gold_Close"].values)
 
-    # --- Tree benchmarks (current-day feature vector, no sequences) --------
+    best_order, best_aic = None, np.inf
+    for p in (0, 1, 2):
+        for q in (0, 1, 2):
+            try:
+                r = ARIMA(log_close[:n_fit], order=(p, 1, q)).fit()
+                if r.aic < best_aic:
+                    best_aic, best_order = r.aic, (p, 1, q)
+            except Exception:
+                continue
+    print(f"[ARIMA] order={best_order}  fit AIC={best_aic:.1f}")
+
+    t0 = time.perf_counter()
+    res = ARIMA(log_close[:n_fit], order=best_order).fit()
+    # absorb validation rows, then roll through the test period
+    res = res.append(log_close[n_fit:n_train], refit=False)
+    preds = []
+    for i in range(n_train, len(df)):
+        res = res.append([log_close[i]], refit=False)  # reveal today's close
+        fc = res.forecast(steps=1)                     # predict tomorrow
+        preds.append(float(np.exp(np.asarray(fc).ravel()[0])))
+    seconds = time.perf_counter() - t0
+
+    evaluate.save_predictions("ARIMA", dates_te, actual, np.array(preds),
+                              results_dir)
+    return {"name": "ARIMA", "n_params": None, "train_seconds": seconds}
+
+
+# ---------------------------------------------------------------------------
+# One experiment = one variable group (expanded to lag columns), all models
+# ---------------------------------------------------------------------------
+def run_experiment(df: pd.DataFrame, variables: list[str],
+                   results_dir: Path = RESULTS_DIR) -> pd.DataFrame:
+    """Train all models on the given variable group's lag columns and write
+    the metrics table. Every model sees the same rows and scalers."""
+    set_seed()
+    features = lag_columns(variables)
+    n_vars = len(variables)
+    print(f"[train] torch {torch.__version__}  device={DEVICE}  "
+          f"variables={n_vars}  lag columns={len(features)}")
+    X, y, _, y_scaler, n_train = scale_data(df, features)
+    n_fit = fit_split(n_train)
+
+    dates_te = df["Date"].iloc[n_train:]
+    actual = df[PRICE_TARGET].iloc[n_train:].values
+    close_te = df["Gold_Close"].iloc[n_train:].values  # today's close per test row
+
+    Xfit, yfit = X[:n_fit], y[:n_fit]
+    Xval, yval = X[n_fit:n_train], y[n_fit:n_train]
+    Xte = X[n_train:]
+
     records = []
+
+    # --- ARIMA (univariate price series) -----------------------------------
+    records.append(run_arima(df, n_train, n_fit, results_dir))
+
+    # --- Tree benchmarks (same lag rows, fit part only) ---------------------
     for name, est in tree_registry().items():
         print(f"[trees] training {name} ...")
         t0 = time.perf_counter()
-        est.fit(X[:n_train], y[:n_train])
+        est.fit(Xfit, yfit)
         seconds = time.perf_counter() - t0
-        pred = to_price(close_te, est.predict(X[n_train:]), y_scaler)
+        pred = to_price(est.predict(Xte), y_scaler, close_te)
         evaluate.save_predictions(name, dates_te, actual, pred, results_dir)
         records.append({"name": name, "n_params": None,
                         "train_seconds": seconds})
 
-    # --- Neural models (20-day windows) ------------------------------------
-    Xtr, ytr, Xte, _ = make_windows(X, y, n_train)
-    print(f"[neural] train windows={len(Xtr)}  test windows={len(Xte)}")
-    for name, build in neural_registry(X.shape[1]):
+    # --- Neural models (same lag rows; LSTM-family reads lags as sequence) --
+    for name, build in neural_registry(n_vars):
         print(f"[neural] training {name} (lr={LR}, max epochs={EPOCHS}) ...")
-        model, _, seconds = train_torch(name, build(), Xtr, ytr, LR, results_dir)
+        model, _, seconds = train_torch(name, build(), Xfit, yfit, Xval, yval,
+                                        LR, results_dir)
         records.append(_finish_neural(name, model, seconds, Xte, dates_te,
-                                      close_te, actual, y_scaler, results_dir))
+                                      actual, y_scaler, close_te, results_dir))
 
     table = evaluate.summarize(records, results_dir)
     return table
 
 
 if __name__ == "__main__":
-    from .prepare_data import FEATURES, prepare
+    from .prepare_data import ALL_VARS, prepare
     df, _ = prepare()
-    run_experiment(df, FEATURES)
+    run_experiment(df, ALL_VARS)

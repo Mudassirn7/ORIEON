@@ -1,18 +1,27 @@
-"""ORIEON data preparation — Gold Price Prediction (GRN-MLP Ensemble project).
+"""ORIEON data preparation — Gold Price Forecasting (Hybrid GRN-MLP project).
 
-Reads data/gold_clean.csv and data/news_with_scores.csv, builds the 15-feature
-daily dataset with news-sentiment aggregation, runs sanity checks, and writes
-results/processed_15_feature_data.csv and results/data_protocol.json.
+Reads data/gold_clean.csv and data/news_with_scores.csv, builds the 15-variable
+daily dataset with news-sentiment aggregation, converts inputs to STATIONARY
+series, and builds the LAGGED feature table used by all models.
 
-Feature groups (paper Section: Dataset & Feature Description):
-  - 7 base & macroeconomic features (incl. Gold_Close)
-  - 8 multi-dimensional sentiment features
+Stationary inputs (paper: Feature engineering):
+  - log-returns for gold, DXY, silver, crude oil, S&P 500
+  - daily changes for UST10Y and VIX
+  - the 8 sentiment features are already bounded scores (used as-is)
 
-Ablation experiments (paper Section: Ablation Study Design):
-  Exp1_Price     — Gold_Close only                         (1 feature)
-  Exp2_Macro     — Gold_Close + 6 macro indicators         (7 features)
-  Exp3_Sentiment — Gold_Close + 8 sentiment features       (9 features)
-  Exp4_All       — full feature set                       (15 features)
+Lags (made with shift(), so only past data is used — no leakage):
+  - every variable gets lags 1, 2, 3, 5, 10, 20 days
+  - rows with missing lag values are dropped
+
+Target: next-day gold LOG-RETURN (y_ret_t1) — stationary, like the inputs.
+Each predicted return is converted back to a price with today's close,
+y_hat = Close_t * exp(r_hat), and ALL evaluation is on the price scale.
+
+Ablation experiments (variable groups; each expands to its 6 lag columns):
+  E1_Price     — gold only                    (1 variable  -> 6 lag columns)
+  E2_Macro     — gold + 6 macro indicators    (7 variables -> 42 columns)
+  E3_Sentiment — gold + 8 sentiment variables (9 variables -> 54 columns)
+  E4_All       — all 15 variables             (15 variables -> 90 columns)
 
 Runnable standalone:  python -m src.prepare_data
 """
@@ -30,24 +39,49 @@ import pandas as pd
 # --------------------------------------------------------------------------
 SEED = 42
 
-BASE_FEATURES = ["Gold_Close", "DXY", "Silver", "CrudeOil", "UST10Y", "VIX", "SP500"]
+# Raw columns pulled from gold_clean.csv
+BASE_RAW = ["Gold_Close", "DXY", "Silver", "CrudeOil", "UST10Y", "VIX", "SP500"]
 
 SENTIMENT_FEATURES = [
     "Sentiment_Mean", "Sentiment_Std", "Sentiment_Min", "Sentiment_Max",
     "Positive_Ratio", "Negative_Ratio", "News_Available", "News_Count_Log",
 ]
 
-FEATURES = BASE_FEATURES + SENTIMENT_FEATURES   # full 15-feature set
-PRICE_TARGET = "y_close_t1"   # next-day close (metrics isi par bante hain)
-TARGET = "y_logret_t1"        # next-day log-return (models isko predict karte hain)
-
-# Ablation study: 4 incremental feature modes (paper protocol).
-EXPERIMENTS = {
-    "Exp1_Price": ["Gold_Close"],
-    "Exp2_Macro": BASE_FEATURES,
-    "Exp3_Sentiment": ["Gold_Close"] + SENTIMENT_FEATURES,
-    "Exp4_All": FEATURES,
+# Stationary transforms: stationary_name -> (raw column, kind)
+STATIONARY_MAP = {
+    "gold_ret": ("Gold_Close", "logret"),
+    "dxy_ret": ("DXY", "logret"),
+    "silver_ret": ("Silver", "logret"),
+    "oil_ret": ("CrudeOil", "logret"),
+    "sp500_ret": ("SP500", "logret"),
+    "ust10y_chg": ("UST10Y", "diff"),
+    "vix_chg": ("VIX", "diff"),
 }
+
+PRICE_VARS = ["gold_ret"]                       # 1
+MACRO_VARS = list(STATIONARY_MAP)               # 7 (gold + 6 macro)
+SENT_VARS = SENTIMENT_FEATURES                  # 8
+ALL_VARS = MACRO_VARS + SENT_VARS               # 15
+
+LAGS = (1, 2, 3, 5, 10, 20)
+N_LAGS = len(LAGS)
+
+PRICE_TARGET = "y_close_t1"   # next-day close — the EVALUATION target (USD)
+RET_TARGET = "y_ret_t1"       # next-day log-return — the TRAINING target
+
+# Ablation study: 4 incremental variable modes (paper protocol).
+EXPERIMENTS = {
+    "E1_Price": PRICE_VARS,
+    "E2_Macro": MACRO_VARS,
+    "E3_Sentiment": PRICE_VARS + SENT_VARS,
+    "E4_All": ALL_VARS,
+}
+
+
+def lag_columns(variables: list[str]) -> list[str]:
+    """Variable-major ordering: [v1_lag1, v1_lag2, ..., v1_lag20, v2_lag1, ...]"""
+    return [f"{v}_lag{lag}" for v in variables for lag in LAGS]
+
 
 # Exact relevance terms from the protocol — literal substring matches.
 # NOTE: "fed " intentionally has a trailing space.
@@ -102,7 +136,7 @@ def aggregate_daily(news_rel: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
-    """Full pipeline. Returns (merged_df, protocol_info)."""
+    """Full pipeline. Returns (lagged_df, protocol_info)."""
     gold, news = load_raw(data_dir)
     news_rel = filter_relevant(news)
     daily = aggregate_daily(news_rel)
@@ -123,23 +157,46 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
     # 8. News_Count_Log = log1p(News_Count).
     df["News_Count_Log"] = np.log1p(df["News_Count"])
 
-    # Keep only protocol columns.
-    df[TARGET] = np.log(df[PRICE_TARGET] / df["Gold_Close"])
-    out = df[["Date"] + FEATURES + [PRICE_TARGET, TARGET]].copy()
+    # 9. Stationary transforms of market variables.
+    for new_col, (raw_col, kind) in STATIONARY_MAP.items():
+        if kind == "logret":
+            df[new_col] = np.log(df[raw_col]).diff()
+        else:
+            df[new_col] = df[raw_col].diff()
 
-    # 9. Sanity checks: all features + targets exist, no NaN.
-    assert len(FEATURES) == len(set(FEATURES)), "duplicate feature names"
-    missing_cols = [c for c in FEATURES + [PRICE_TARGET, TARGET] if c not in out.columns]
-    assert not missing_cols, f"missing columns: {missing_cols}"
-    nan_counts = out[FEATURES + [PRICE_TARGET, TARGET]].isna().sum()
+    # 9b. Targets: next-day log-return (training) and next-day close (eval).
+    df[RET_TARGET] = df["gold_ret"].shift(-1)
+    if PRICE_TARGET not in df.columns:
+        df[PRICE_TARGET] = df["Gold_Close"].shift(-1)
+
+    # 10. Lagged feature table (shift => past data only, no leakage).
+    for var in ALL_VARS:
+        for lag in LAGS:
+            df[f"{var}_lag{lag}"] = df[var].shift(lag)
+
+    all_lag_cols = lag_columns(ALL_VARS)
+    out = df[["Date", "Gold_Close", PRICE_TARGET, RET_TARGET] + all_lag_cols].copy()
+
+    # 11. Drop rows with missing lag/transform values (first ~21 rows).
+    before = len(out)
+    out = out.dropna().reset_index(drop=True)
+
+    # 12. Sanity checks.
+    assert len(all_lag_cols) == len(set(all_lag_cols)), "duplicate lag columns"
+    nan_counts = out[all_lag_cols + [PRICE_TARGET, RET_TARGET]].isna().sum()
     assert int(nan_counts.sum()) == 0, f"NaN found:\n{nan_counts[nan_counts > 0]}"
 
     info = {
         "seed": SEED,
-        "feature_list": FEATURES,
-        "experiments": {k: v for k, v in EXPERIMENTS.items()},
-        "target": TARGET,
+        "variables": ALL_VARS,
+        "lags": list(LAGS),
+        "n_lag_columns_total": len(all_lag_cols),
+        "experiments": {k: {"variables": v, "n_lag_columns": len(lag_columns(v))}
+                        for k, v in EXPERIMENTS.items()},
+        "target": RET_TARGET,
+        "evaluation_target": PRICE_TARGET,
         "n_rows_total": int(len(out)),
+        "n_rows_dropped_for_lags": int(before - len(out)),
         "date_range": [str(out["Date"].min().date()), str(out["Date"].max().date())],
         "n_headlines_total": int(len(news)),
         "n_headlines_relevant": int(len(news_rel)),
@@ -151,7 +208,7 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
 
 
 def split_indices(df: pd.DataFrame) -> tuple[int, int]:
-    """Chronological 80/20 split, no validation set, never shuffled."""
+    """Chronological 80/20 split, never shuffled."""
     n = len(df)
     n_train = int(n * TRAIN_FRACTION)
     return n_train, n - n_train
@@ -180,7 +237,7 @@ def prepare(data_dir: Path = DATA_DIR, results_dir: Path = RESULTS_DIR) -> tuple
     df, info = build_dataset(data_dir)
     info = add_split_info(df, info)
 
-    out_csv = results_dir / "processed_15_feature_data.csv"
+    out_csv = results_dir / "processed_lagged_feature_data.csv"
     df.to_csv(out_csv, index=False)
 
     with open(results_dir / "data_protocol.json", "w") as f:
