@@ -76,15 +76,13 @@ Proposed hybrids: **Hybrid-GRN-MLP** (GRN + MLP, learned gate) and
 
 ## Feature Engineering (lags)
 
-- Stationary inputs: log-returns for gold, DXY, silver, crude oil and S&P 500;
-  daily changes for UST10Y and VIX; the 8 sentiment features are used as-is.
+- Inputs are **raw values** (no log, no returns, no standardization):
+  Gold_Close, DXY, Silver, CrudeOil, UST10Y, VIX, SP500 and the 8 sentiment
+  features, all used as-is.
 - Every variable gets lags 1, 2, 3, 5, 10 and 20 days, built with `shift()`
   (past data only — no leakage); rows with missing lag values are dropped.
-- Target: the **next-day gold log-return** (stationary, like the inputs).
-  Each predicted return is converted back to a price with today's close
-  (`price = Close_t · exp(r)`); **all metrics are computed on the price
-  scale**. All models read the same lagged feature table, the same
-  train/validation/test rows and the same scalers.
+- Target: the **next-day closing price** in USD. All models read the same
+  lagged feature table and the same train/validation/test rows.
 
 ## Ablation Study Design (4 Experiments)
 
@@ -107,10 +105,9 @@ of every model against the proposed hybrid (p < 0.05 = significant).
 
 ## Methodological notes (leakage control)
 
-- Models predict the **next-day log-return** from stationary, lagged
-  inputs (log-returns / daily changes / sentiment scores, lags 1–20 days);
-  predictions are converted back to prices for evaluation.
-- Scalers are fit on **training rows only**; the split is chronological 80/20,
+- Models predict the **next-day closing price** directly from raw, lagged
+  inputs (price / macro / sentiment values as-is, lags 1–20 days).
+- No scaling is applied anywhere; the split is chronological 80/20,
   never shuffled; the last 15% of training rows form a validation set.
 - Neural models use **validation-based early stopping** (patience 10, max 100
   epochs); test data is never used for any selection.

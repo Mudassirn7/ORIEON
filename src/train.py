@@ -9,10 +9,8 @@ Same environment for all models:
     series only, as its design requires)
   - same train / validation / test rows (chronological 80/20; the last 15%
     of the training rows form the validation set)
-  - same scaler (fit on training rows only) and the same target:
-    the next-day gold log-return. Predicted returns are converted back to
-    prices with today's close (price = Close_t * exp(r)); all metrics are
-    computed on the price scale.
+  - no scaling anywhere (raw USD values, no log, no standardization) and
+    the same target: the next-day closing price in USD
   - no extra tuning for any single model
 
 Neural protocol (do not change):
@@ -36,13 +34,12 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 from . import evaluate
 from .models import (LSTMModel, MLP, GRNModel, HybridGRNMLP, HybridGRNLSTM,
                      count_parameters, N_LAGS)
-from .prepare_data import PRICE_TARGET, RET_TARGET, lag_columns, split_indices
+from .prepare_data import PRICE_TARGET, lag_columns, split_indices
 
 SEED = 42
 EPOCHS = 100        # max epochs (early stopping decides the real stop)
@@ -69,17 +66,15 @@ def set_seed(seed: int = SEED) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Scaling (train rows only) and the shared row split
+# Feature/target matrices (raw values — no scaling anywhere)
 # ---------------------------------------------------------------------------
 def scale_data(df: pd.DataFrame, features: list[str]):
-    """Fit a StandardScaler for inputs and a separate one for the log-return
-    target on TRAINING rows only; transform the full table."""
+    """Return raw feature and target matrices (no log, no standardization).
+    Name kept for pipeline compatibility."""
     n_train, _ = split_indices(df)
-    x_scaler = StandardScaler().fit(df[features].iloc[:n_train])
-    y_scaler = StandardScaler().fit(df[[RET_TARGET]].iloc[:n_train])
-    X = x_scaler.transform(df[features]).astype(np.float32)
-    y = y_scaler.transform(df[[RET_TARGET]]).astype(np.float32).ravel()
-    return X, y, x_scaler, y_scaler, n_train
+    X = df[features].values.astype(np.float32)
+    y = df[PRICE_TARGET].values.astype(np.float32)
+    return X, y, None, None, n_train
 
 
 def fit_split(n_train: int) -> int:
@@ -162,18 +157,14 @@ def predict_torch(model: torch.nn.Module, X: np.ndarray) -> np.ndarray:
     return np.concatenate(preds)
 
 
-def to_price(scaled_pred, y_scaler, close_today):
-    """scaled log-return prediction -> original USD price.
-
-    r = unscaled next-day log-return; price = Close_today * exp(r)."""
-    r = y_scaler.inverse_transform(
-        np.asarray(scaled_pred).reshape(-1, 1)).ravel()
-    return np.asarray(close_today, dtype=float) * np.exp(r)
+def to_price(pred, y_scaler=None, close_today=None):
+    """Models predict the price directly (raw USD) — identity passthrough."""
+    return np.asarray(pred, dtype=float).ravel()
 
 
 def _finish_neural(name, model, seconds, Xte, dates_te, actual_te,
                    y_scaler, close_te, results_dir=RESULTS_DIR):
-    pred = to_price(predict_torch(model, Xte), y_scaler, close_te)
+    pred = to_price(predict_torch(model, Xte))
     evaluate.save_predictions(name, dates_te, actual_te, pred, results_dir)
     return {"name": name, "n_params": count_parameters(model),
             "train_seconds": seconds}
@@ -213,20 +204,21 @@ def neural_registry(n_vars: int):
 # ARIMA benchmark (univariate; rolling one-step-ahead, leakage-free)
 # ---------------------------------------------------------------------------
 def run_arima(df, n_train, n_fit, results_dir=RESULTS_DIR):
-    """ARIMA on log prices. Order (p,1,q) picked by AIC on the FIT rows only.
-    Rolling one-step-ahead forecasts over the test period: today's close is
-    appended (refit=False) only AFTER forecasting the next day."""
+    """ARIMA on raw prices (no log). Order (p,1,q) picked by AIC on the FIT
+    rows only. Rolling one-step-ahead forecasts over the test period:
+    today's close is appended (refit=False) only AFTER forecasting the
+    next day."""
     from statsmodels.tsa.arima.model import ARIMA
 
     dates_te = df["Date"].iloc[n_train:]
     actual = df[PRICE_TARGET].iloc[n_train:].values
-    log_close = np.log(df["Gold_Close"].values)
+    close = df["Gold_Close"].values.astype(float)
 
     best_order, best_aic = None, np.inf
     for p in (0, 1, 2):
         for q in (0, 1, 2):
             try:
-                r = ARIMA(log_close[:n_fit], order=(p, 1, q)).fit()
+                r = ARIMA(close[:n_fit], order=(p, 1, q)).fit()
                 if r.aic < best_aic:
                     best_aic, best_order = r.aic, (p, 1, q)
             except Exception:
@@ -234,14 +226,14 @@ def run_arima(df, n_train, n_fit, results_dir=RESULTS_DIR):
     print(f"[ARIMA] order={best_order}  fit AIC={best_aic:.1f}")
 
     t0 = time.perf_counter()
-    res = ARIMA(log_close[:n_fit], order=best_order).fit()
+    res = ARIMA(close[:n_fit], order=best_order).fit()
     # absorb validation rows, then roll through the test period
-    res = res.append(log_close[n_fit:n_train], refit=False)
+    res = res.append(close[n_fit:n_train], refit=False)
     preds = []
     for i in range(n_train, len(df)):
-        res = res.append([log_close[i]], refit=False)  # reveal today's close
-        fc = res.forecast(steps=1)                     # predict tomorrow
-        preds.append(float(np.exp(np.asarray(fc).ravel()[0])))
+        res = res.append([close[i]], refit=False)  # reveal today's close
+        fc = res.forecast(steps=1)                   # predict tomorrow
+        preds.append(float(np.asarray(fc).ravel()[0]))
     seconds = time.perf_counter() - t0
 
     evaluate.save_predictions("ARIMA", dates_te, actual, np.array(preds),
@@ -261,12 +253,12 @@ def run_experiment(df: pd.DataFrame, variables: list[str],
     n_vars = len(variables)
     print(f"[train] torch {torch.__version__}  device={DEVICE}  "
           f"variables={n_vars}  lag columns={len(features)}")
-    X, y, _, y_scaler, n_train = scale_data(df, features)
+    X, y, _, _, n_train = scale_data(df, features)
     n_fit = fit_split(n_train)
 
     dates_te = df["Date"].iloc[n_train:]
     actual = df[PRICE_TARGET].iloc[n_train:].values
-    close_te = df["Gold_Close"].iloc[n_train:].values  # today's close per test row
+    close_te = None  # no return->price conversion anymore
 
     Xfit, yfit = X[:n_fit], y[:n_fit]
     Xval, yval = X[n_fit:n_train], y[n_fit:n_train]
@@ -283,7 +275,7 @@ def run_experiment(df: pd.DataFrame, variables: list[str],
         t0 = time.perf_counter()
         est.fit(Xfit, yfit)
         seconds = time.perf_counter() - t0
-        pred = to_price(est.predict(Xte), y_scaler, close_te)
+        pred = to_price(est.predict(Xte))
         evaluate.save_predictions(name, dates_te, actual, pred, results_dir)
         records.append({"name": name, "n_params": None,
                         "train_seconds": seconds})
@@ -294,7 +286,7 @@ def run_experiment(df: pd.DataFrame, variables: list[str],
         model, _, seconds = train_torch(name, build(), Xfit, yfit, Xval, yval,
                                         LR, results_dir)
         records.append(_finish_neural(name, model, seconds, Xte, dates_te,
-                                      actual, y_scaler, close_te, results_dir))
+                                      actual, None, None, results_dir))
 
     table = evaluate.summarize(records, results_dir)
     return table

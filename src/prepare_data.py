@@ -1,21 +1,19 @@
 """ORIEON data preparation — Gold Price Forecasting (Hybrid GRN-MLP project).
 
 Reads data/gold_clean.csv and data/news_with_scores.csv, builds the 15-variable
-daily dataset with news-sentiment aggregation, converts inputs to STATIONARY
-series, and builds the LAGGED feature table used by all models.
+daily dataset with news-sentiment aggregation, and builds the LAGGED feature
+table used by all models.
 
-Stationary inputs (paper: Feature engineering):
-  - log-returns for gold, DXY, silver, crude oil, S&P 500
-  - daily changes for UST10Y and VIX
-  - the 8 sentiment features are already bounded scores (used as-is)
+Inputs are RAW values (no log, no returns, no standardization):
+  - Gold_Close, DXY, Silver, CrudeOil, UST10Y, VIX, SP500 as-is
+  - the 8 sentiment features as-is
 
 Lags (made with shift(), so only past data is used — no leakage):
   - every variable gets lags 1, 2, 3, 5, 10, 20 days
   - rows with missing lag values are dropped
 
-Target: next-day gold LOG-RETURN (y_ret_t1) — stationary, like the inputs.
-Each predicted return is converted back to a price with today's close,
-y_hat = Close_t * exp(r_hat), and ALL evaluation is on the price scale.
+Target: next-day closing price (y_close_t1) in USD — models predict the
+price directly; evaluation is on the price scale.
 
 Ablation experiments (variable groups; each expands to its 6 lag columns):
   E1_Price     — gold only                    (1 variable  -> 6 lag columns)
@@ -47,27 +45,16 @@ SENTIMENT_FEATURES = [
     "Positive_Ratio", "Negative_Ratio", "News_Available", "News_Count_Log",
 ]
 
-# Stationary transforms: stationary_name -> (raw column, kind)
-STATIONARY_MAP = {
-    "gold_ret": ("Gold_Close", "logret"),
-    "dxy_ret": ("DXY", "logret"),
-    "silver_ret": ("Silver", "logret"),
-    "oil_ret": ("CrudeOil", "logret"),
-    "sp500_ret": ("SP500", "logret"),
-    "ust10y_chg": ("UST10Y", "diff"),
-    "vix_chg": ("VIX", "diff"),
-}
-
-PRICE_VARS = ["gold_ret"]                       # 1
-MACRO_VARS = list(STATIONARY_MAP)               # 7 (gold + 6 macro)
+# Raw market variables used as-is (no log, no returns, no standardization).
+PRICE_VARS = ["Gold_Close"]                     # 1
+MACRO_VARS = BASE_RAW                           # 7 (gold + 6 macro)
 SENT_VARS = SENTIMENT_FEATURES                  # 8
 ALL_VARS = MACRO_VARS + SENT_VARS               # 15
 
 LAGS = (1, 2, 3, 5, 10, 20)
 N_LAGS = len(LAGS)
 
-PRICE_TARGET = "y_close_t1"   # next-day close — the EVALUATION target (USD)
-RET_TARGET = "y_ret_t1"       # next-day log-return — the TRAINING target
+PRICE_TARGET = "y_close_t1"   # next-day close — the prediction target (USD)
 
 # Ablation study: 4 incremental variable modes (paper protocol).
 EXPERIMENTS = {
@@ -157,15 +144,7 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
     # 8. News_Count_Log = log1p(News_Count).
     df["News_Count_Log"] = np.log1p(df["News_Count"])
 
-    # 9. Stationary transforms of market variables.
-    for new_col, (raw_col, kind) in STATIONARY_MAP.items():
-        if kind == "logret":
-            df[new_col] = np.log(df[raw_col]).diff()
-        else:
-            df[new_col] = df[raw_col].diff()
-
-    # 9b. Targets: next-day log-return (training) and next-day close (eval).
-    df[RET_TARGET] = df["gold_ret"].shift(-1)
+    # 9. Target: next-day closing price (raw USD, no transforms).
     if PRICE_TARGET not in df.columns:
         df[PRICE_TARGET] = df["Gold_Close"].shift(-1)
 
@@ -175,15 +154,15 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
             df[f"{var}_lag{lag}"] = df[var].shift(lag)
 
     all_lag_cols = lag_columns(ALL_VARS)
-    out = df[["Date", "Gold_Close", PRICE_TARGET, RET_TARGET] + all_lag_cols].copy()
+    out = df[["Date", "Gold_Close", PRICE_TARGET] + all_lag_cols].copy()
 
-    # 11. Drop rows with missing lag/transform values (first ~21 rows).
+    # 11. Drop rows with missing lag values (first ~20 rows).
     before = len(out)
     out = out.dropna().reset_index(drop=True)
 
     # 12. Sanity checks.
     assert len(all_lag_cols) == len(set(all_lag_cols)), "duplicate lag columns"
-    nan_counts = out[all_lag_cols + [PRICE_TARGET, RET_TARGET]].isna().sum()
+    nan_counts = out[all_lag_cols + [PRICE_TARGET]].isna().sum()
     assert int(nan_counts.sum()) == 0, f"NaN found:\n{nan_counts[nan_counts > 0]}"
 
     info = {
@@ -193,8 +172,7 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
         "n_lag_columns_total": len(all_lag_cols),
         "experiments": {k: {"variables": v, "n_lag_columns": len(lag_columns(v))}
                         for k, v in EXPERIMENTS.items()},
-        "target": RET_TARGET,
-        "evaluation_target": PRICE_TARGET,
+        "target": PRICE_TARGET,
         "n_rows_total": int(len(out)),
         "n_rows_dropped_for_lags": int(before - len(out)),
         "date_range": [str(out["Date"].min().date()), str(out["Date"].max().date())],
