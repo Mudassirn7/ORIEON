@@ -3,9 +3,9 @@
 Metrics are always computed from the saved prediction arrays
 (results/<exp>/<ModelName>_test_predictions.csv), on the original price scale.
 
-Metrics: MAE, MSE, RMSE, R^2, MAPE, DirAcc (directional accuracy), plus a
-Diebold–Mariano test of every model against the proposed hybrid
-(p < 0.05 = the difference is statistically significant).
+Metrics: MAE, MSE, RMSE, R^2, MAPE, plus a Diebold–Mariano test of every
+model against the proposed hybrid (p < 0.05 = the difference is
+statistically significant).
 """
 
 from __future__ import annotations
@@ -20,14 +20,15 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = ROOT / "results"
 
 # Fixed protocol order for all results tables (comparison asaan ho).
-MODEL_ORDER = ["LSTM", "LightGBM", "RandomForest", "ARIMA", "MLP", "GRN",
-               "Hybrid-GRN-LSTM", "Hybrid-GRN-MLP"]
+# File 1 (baselines) first, then File 2 (hybrids).
+MODEL_ORDER = ["ARIMA", "RandomForest", "LightGBM", "MLP", "LSTM", "GRN",
+               "Hybrid-GRN-MLP", "Hybrid-GRN-LSTM"]
 
 PROPOSED = "Hybrid-GRN-MLP"
 
 
 def compute_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
-    """MAE, MSE, RMSE, R^2, MAPE (division-by-zero guarded), DirAcc, n."""
+    """MAE, MSE, RMSE, R^2, MAPE (division-by-zero guarded), n."""
     actual = np.asarray(actual, dtype=float)
     predicted = np.asarray(predicted, dtype=float)
     err = predicted - actual
@@ -39,15 +40,8 @@ def compute_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
     r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
     nz = np.abs(actual) > 1e-12
     mape = float(np.mean(np.abs(err[nz] / actual[nz])) * 100) if nz.any() else float("nan")
-    # Directional accuracy: did the model get the day-over-day move right?
-    if len(actual) > 1:
-        prev = actual[:-1]
-        da = float(np.mean(np.sign(predicted[1:] - prev)
-                           == np.sign(actual[1:] - prev)) * 100)
-    else:
-        da = float("nan")
     return {"MAE": mae, "MSE": mse, "RMSE": rmse, "R2": r2, "MAPE": mape,
-            "DirAcc": da, "n": int(len(actual))}
+            "n": int(len(actual))}
 
 
 def dm_pvalue(actual: np.ndarray, pred_a: np.ndarray, pred_b: np.ndarray) -> float:
@@ -121,7 +115,8 @@ def summarize(records: list[dict], results_dir: Path = RESULTS_DIR) -> pd.DataFr
         ts = float("nan") if ts is None else round(float(ts), 2)
         row = {"Model": rec["name"],
                "n_params": rec.get("n_params"),
-               "train_seconds": ts}
+               "train_seconds": ts,
+               "ARIMA_order": rec.get("arima_order")}
         row.update(metrics[rec["name"]])
         p = dm.get(rec["name"])
         row["DM_p_vs_hybrid"] = round(p, 4) if p is not None and math.isfinite(p) else None
@@ -145,10 +140,13 @@ def resummarize(results_dir: Path = RESULTS_DIR) -> pd.DataFrame:
     old_path = results_dir / "test_results.csv"
     if old_path.exists():
         prev = pd.read_csv(old_path)
-        old = prev.set_index("Model")[["n_params", "train_seconds"]].to_dict("index")
+        cols = [c for c in ("n_params", "train_seconds", "ARIMA_order")
+                if c in prev.columns]
+        old = prev.set_index("Model")[cols].to_dict("index")
     records = [{"name": n,
                 "n_params": old.get(n, {}).get("n_params"),
-                "train_seconds": old.get(n, {}).get("train_seconds")}
+                "train_seconds": old.get(n, {}).get("train_seconds"),
+                "arima_order": old.get(n, {}).get("ARIMA_order")}
                for n in metrics]
     return summarize(records, results_dir)
 

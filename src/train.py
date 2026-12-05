@@ -1,16 +1,13 @@
-"""ORIEON training — Hybrid GRN-MLP project (same environment for all models).
-
-Models per experiment:
-  Benchmarks : LSTM, LightGBM, RandomForest, ARIMA, MLP, GRN
-  Hybrids    : Hybrid-GRN-LSTM, Hybrid-GRN-MLP (proposed; learned gate)
+"""ORIEON training utilities — shared by py1_base_models.py and py2_hybrid_models.py.
 
 Same environment for all models:
   - every model gets the SAME lagged feature table (ARIMA uses the price
     series only, as its design requires)
   - same train / validation / test rows (chronological 80/20; the last 15%
     of the training rows form the validation set)
-  - no scaling anywhere (raw USD values, no log, no standardization) and
-    the same target: the next-day closing price in USD
+  - same target: the next-day closing price in USD (raw prices, no log)
+  - StandardScaler fit on TRAINING rows only, applied to neural models
+    (MLP, LSTM, GRN, hybrids). Tree models do not need scaling.
   - no extra tuning for any single model
 
 Neural protocol (do not change):
@@ -25,15 +22,16 @@ Device: uses CUDA when available, otherwise CPU.
 from __future__ import annotations
 
 import json
-import math
 import random
 import time
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 from . import evaluate
@@ -65,21 +63,48 @@ def set_seed(seed: int = SEED) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-# ---------------------------------------------------------------------------
-# Feature/target matrices (raw values — no scaling anywhere)
-# ---------------------------------------------------------------------------
-def scale_data(df: pd.DataFrame, features: list[str]):
-    """Return raw feature and target matrices (no log, no standardization).
-    Name kept for pipeline compatibility."""
-    n_train, _ = split_indices(df)
-    X = df[features].values.astype(np.float32)
-    y = df[PRICE_TARGET].values.astype(np.float32)
-    return X, y, None, None, n_train
-
-
 def fit_split(n_train: int) -> int:
     """End index of the fit part: first 85% of the training rows."""
     return int(n_train * (1 - VAL_FRACTION))
+
+
+# ---------------------------------------------------------------------------
+# Scaling (fit on TRAINING rows only) — neural models only; trees stay raw
+# ---------------------------------------------------------------------------
+def scale_data(df: pd.DataFrame, features: list[str]):
+    """StandardScaler for inputs and for the price target, fit on TRAINING
+    rows only. Returns raw + scaled matrices and the fitted scalers."""
+    n_train, _ = split_indices(df)
+    x_scaler = StandardScaler().fit(df[features].iloc[:n_train])
+    y_scaler = StandardScaler().fit(df[[PRICE_TARGET]].iloc[:n_train])
+
+    X_raw = df[features].values.astype(np.float32)
+    y_raw = df[PRICE_TARGET].values.astype(np.float32)
+    X_scaled = x_scaler.transform(df[features]).astype(np.float32)
+    y_scaled = y_scaler.transform(df[[PRICE_TARGET]]).astype(np.float32).ravel()
+    return {"X_raw": X_raw, "y_raw": y_raw,
+            "X_scaled": X_scaled, "y_scaled": y_scaled,
+            "x_scaler": x_scaler, "y_scaler": y_scaler, "n_train": n_train}
+
+
+def save_scalers(data: dict, results_dir: Path) -> Path:
+    """joblib.dump the fitted scalers so File 2 (hybrids) reuses the SAME
+    scaling as File 1 (baselines)."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out = results_dir / "scalers.joblib"
+    joblib.dump({"x_scaler": data["x_scaler"], "y_scaler": data["y_scaler"]},
+                out)
+    return out
+
+
+def load_scalers(results_dir: Path) -> dict:
+    return joblib.load(results_dir / "scalers.joblib")
+
+
+def to_price(scaled_pred, y_scaler):
+    """scaled price -> original USD price (y_test is never scaled)."""
+    return y_scaler.inverse_transform(
+        np.asarray(scaled_pred).reshape(-1, 1)).ravel()
 
 
 # ---------------------------------------------------------------------------
@@ -157,24 +182,20 @@ def predict_torch(model: torch.nn.Module, X: np.ndarray) -> np.ndarray:
     return np.concatenate(preds)
 
 
-def to_price(pred, y_scaler=None, close_today=None):
-    """Models predict the price directly (raw USD) — identity passthrough."""
-    return np.asarray(pred, dtype=float).ravel()
-
-
-def _finish_neural(name, model, seconds, Xte, dates_te, actual_te,
-                   y_scaler, close_te, results_dir=RESULTS_DIR):
-    pred = to_price(predict_torch(model, Xte))
+def _finish_neural(name, model, seconds, Xte_scaled, dates_te, actual_te,
+                   y_scaler, results_dir=RESULTS_DIR):
+    """Predict on scaled test inputs, inverse-transform to USD, save."""
+    pred = to_price(predict_torch(model, Xte_scaled), y_scaler)
     evaluate.save_predictions(name, dates_te, actual_te, pred, results_dir)
     return {"name": name, "n_params": count_parameters(model),
             "train_seconds": seconds}
 
 
 # ---------------------------------------------------------------------------
-# Model registry — 6 benchmarks + 2 hybrids
+# Model registries
 # ---------------------------------------------------------------------------
 def tree_registry():
-    """Tree benchmarks with the protocol hyperparameters."""
+    """Tree benchmarks (no scaling needed)."""
     from lightgbm import LGBMRegressor
 
     return {
@@ -188,111 +209,132 @@ def tree_registry():
     }
 
 
-def neural_registry(n_vars: int):
-    """Neural models: LSTM, MLP, GRN benchmarks + the two hybrids."""
+def base_neural_registry(n_vars: int):
+    """File 1 neural baselines: MLP, LSTM, GRN (in protocol order)."""
     n_inputs = n_vars * N_LAGS
     return [
-        ("LSTM", lambda: LSTMModel(n_vars=n_vars)),
         ("MLP", lambda: MLP(n_inputs=n_inputs)),
+        ("LSTM", lambda: LSTMModel(n_vars=n_vars)),
         ("GRN", lambda: GRNModel(n_inputs=n_inputs)),
-        ("Hybrid-GRN-LSTM", lambda: HybridGRNLSTM(n_vars=n_vars)),
+    ]
+
+
+def hybrid_registry(n_vars: int):
+    """File 2 proposed hybrids: Hybrid-GRN-MLP first (stable one), then
+    Hybrid-GRN-LSTM (the unstable one)."""
+    n_inputs = n_vars * N_LAGS
+    return [
         ("Hybrid-GRN-MLP", lambda: HybridGRNMLP(n_inputs=n_inputs)),
+        ("Hybrid-GRN-LSTM", lambda: HybridGRNLSTM(n_vars=n_vars)),
     ]
 
 
 # ---------------------------------------------------------------------------
-# ARIMA benchmark (univariate; rolling one-step-ahead, leakage-free)
+# Auto-ARIMA benchmark (univariate; rolling one-step-ahead, leakage-free)
 # ---------------------------------------------------------------------------
-def run_arima(df, n_train, n_fit, results_dir=RESULTS_DIR):
-    """ARIMA on raw prices (no log). Order (p,1,q) picked by AIC on the FIT
-    rows only. Rolling one-step-ahead forecasts over the test period:
-    today's close is appended (refit=False) only AFTER forecasting the
-    next day."""
-    from statsmodels.tsa.arima.model import ARIMA
+def run_auto_arima(df, n_train, n_fit, results_dir=RESULTS_DIR):
+    """auto_arima picks (p,d,q) by AIC on the FIT rows only (raw prices).
+    Rolling one-step-ahead over the test period: today's close is revealed
+    (model.update) only AFTER forecasting the next day.
+
+    Returns the record dict (with the chosen order) and the predictions."""
+    from pmdarima import auto_arima
 
     dates_te = df["Date"].iloc[n_train:]
     actual = df[PRICE_TARGET].iloc[n_train:].values
     close = df["Gold_Close"].values.astype(float)
 
-    best_order, best_aic = None, np.inf
-    for p in (0, 1, 2):
-        for q in (0, 1, 2):
-            try:
-                r = ARIMA(close[:n_fit], order=(p, 1, q)).fit()
-                if r.aic < best_aic:
-                    best_aic, best_order = r.aic, (p, 1, q)
-            except Exception:
-                continue
-    print(f"[ARIMA] order={best_order}  fit AIC={best_aic:.1f}")
-
     t0 = time.perf_counter()
-    res = ARIMA(close[:n_fit], order=best_order).fit()
+    model = auto_arima(close[:n_fit], start_p=0, start_q=0, max_p=5, max_q=5,
+                       d=None, seasonal=False, information_criterion="aic",
+                       stepwise=True, suppress_warnings=True)
+    order = tuple(int(v) for v in model.order)
+    print(f"[ARIMA] auto_arima order={order}")
+
     # absorb validation rows, then roll through the test period
-    res = res.append(close[n_fit:n_train], refit=False)
+    model.update(close[n_fit:n_train])
     preds = []
     for i in range(n_train, len(df)):
-        res = res.append([close[i]], refit=False)  # reveal today's close
-        fc = res.forecast(steps=1)                   # predict tomorrow
-        preds.append(float(np.asarray(fc).ravel()[0]))
+        fc = np.asarray(model.predict(n_periods=1)).ravel()[0]  # tomorrow
+        preds.append(float(fc))
+        model.update([close[i]])  # reveal today's close AFTER forecasting
     seconds = time.perf_counter() - t0
 
     evaluate.save_predictions("ARIMA", dates_te, actual, np.array(preds),
                               results_dir)
-    return {"name": "ARIMA", "n_params": None, "train_seconds": seconds}
+    record = {"name": "ARIMA", "n_params": None, "train_seconds": seconds,
+              "arima_order": str(order)}
+    return record, np.array(preds)
+
+
+def copy_arima_predictions(src_dir: Path, dst_dir: Path) -> None:
+    """ARIMA uses only the price series, so its result is identical across
+    experiments — run once, copy the predictions file."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src = src_dir / "ARIMA_test_predictions.csv"
+    dst = dst_dir / "ARIMA_test_predictions.csv"
+    dst.write_bytes(src.read_bytes())
 
 
 # ---------------------------------------------------------------------------
-# One experiment = one variable group (expanded to lag columns), all models
+# Shared experiment context (rows, dates, actuals — identical everywhere)
 # ---------------------------------------------------------------------------
-def run_experiment(df: pd.DataFrame, variables: list[str],
-                   results_dir: Path = RESULTS_DIR) -> pd.DataFrame:
-    """Train all models on the given variable group's lag columns and write
-    the metrics table. Every model sees the same rows and scalers."""
-    set_seed()
+def experiment_context(df: pd.DataFrame, variables: list[str]):
     features = lag_columns(variables)
-    n_vars = len(variables)
-    print(f"[train] torch {torch.__version__}  device={DEVICE}  "
-          f"variables={n_vars}  lag columns={len(features)}")
-    X, y, _, _, n_train = scale_data(df, features)
+    data = scale_data(df, features)
+    n_train = data["n_train"]
     n_fit = fit_split(n_train)
+    ctx = {
+        "features": features, "n_vars": len(variables),
+        "n_train": n_train, "n_fit": n_fit,
+        "dates_te": df["Date"].iloc[n_train:],
+        "actual": df[PRICE_TARGET].iloc[n_train:].values,
+        "data": data,
+    }
+    return ctx
 
-    dates_te = df["Date"].iloc[n_train:]
-    actual = df[PRICE_TARGET].iloc[n_train:].values
-    close_te = None  # no return->price conversion anymore
 
-    Xfit, yfit = X[:n_fit], y[:n_fit]
-    Xval, yval = X[n_fit:n_train], y[n_fit:n_train]
-    Xte = X[n_train:]
-
+def train_trees(ctx, results_dir: Path):
+    """RandomForest + LightGBM on RAW values (scaling zaroori nahi)."""
+    data, n_fit, n_train = ctx["data"], ctx["n_fit"], ctx["n_train"]
+    Xfit, yfit = data["X_raw"][:n_fit], data["y_raw"][:n_fit]
+    Xte = data["X_raw"][n_train:]
     records = []
-
-    # --- ARIMA (univariate price series) -----------------------------------
-    records.append(run_arima(df, n_train, n_fit, results_dir))
-
-    # --- Tree benchmarks (same lag rows, fit part only) ---------------------
     for name, est in tree_registry().items():
         print(f"[trees] training {name} ...")
         t0 = time.perf_counter()
         est.fit(Xfit, yfit)
         seconds = time.perf_counter() - t0
-        pred = to_price(est.predict(Xte))
-        evaluate.save_predictions(name, dates_te, actual, pred, results_dir)
+        pred = est.predict(Xte)  # already raw USD
+        evaluate.save_predictions(name, ctx["dates_te"], ctx["actual"], pred,
+                                  results_dir)
         records.append({"name": name, "n_params": None,
                         "train_seconds": seconds})
+    return records
 
-    # --- Neural models (same lag rows; LSTM-family reads lags as sequence) --
-    for name, build in neural_registry(n_vars):
+
+def train_neural(ctx, registry, results_dir: Path):
+    """Neural models on SCALED values; predictions inverse-transformed."""
+    data, n_fit, n_train = ctx["data"], ctx["n_fit"], ctx["n_train"]
+    Xfit = data["X_scaled"][:n_fit]
+    yfit = data["y_scaled"][:n_fit]
+    Xval = data["X_scaled"][n_fit:n_train]
+    yval = data["y_scaled"][n_fit:n_train]
+    Xte = data["X_scaled"][n_train:]
+    records = []
+    for name, build in registry(ctx["n_vars"]):
         print(f"[neural] training {name} (lr={LR}, max epochs={EPOCHS}) ...")
         model, _, seconds = train_torch(name, build(), Xfit, yfit, Xval, yval,
                                         LR, results_dir)
-        records.append(_finish_neural(name, model, seconds, Xte, dates_te,
-                                      actual, None, None, results_dir))
-
-    table = evaluate.summarize(records, results_dir)
-    return table
+        records.append(_finish_neural(name, model, seconds, Xte,
+                                      ctx["dates_te"], ctx["actual"],
+                                      data["y_scaler"], results_dir))
+    return records
 
 
 if __name__ == "__main__":
     from .prepare_data import ALL_VARS, prepare
     df, _ = prepare()
-    run_experiment(df, ALL_VARS)
+    ctx = experiment_context(df, ALL_VARS)
+    train_trees(ctx, RESULTS_DIR)
+    train_neural(ctx, base_neural_registry, RESULTS_DIR)

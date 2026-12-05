@@ -1,6 +1,7 @@
 """ORIEON — one command runs the full Hybrid GRN-MLP study:
 
-    data preparation -> 4 ablation experiments x 8 models -> metrics -> figures
+    data preparation -> File 1 (baselines) -> File 2 (hybrids + DM test)
+    -> figures
 
 Experiments (Ablation Study Design; each variable expands to 6 lag columns):
     E1_Price     — gold only                  (1 variable  -> 6 lag columns)
@@ -8,11 +9,14 @@ Experiments (Ablation Study Design; each variable expands to 6 lag columns):
     E3_Sentiment — gold + 8 sentiment         (9 variables -> 54 columns)
     E4_All       — all 15 variables           (15 variables -> 90 columns)
 
-Models: LSTM, LightGBM, RandomForest, ARIMA, MLP, GRN (benchmarks)
-        + Hybrid-GRN-LSTM, Hybrid-GRN-MLP (proposed hybrids, learned gate).
+Models (protocol order):
+    File 1 baselines: ARIMA (auto_arima), RandomForest, LightGBM, MLP, LSTM, GRN
+    File 2 hybrids  : Hybrid-GRN-MLP, Hybrid-GRN-LSTM (proposed, learned gate)
 
 Usage:
-    python run_all.py
+    python run_all.py            # poora pipeline
+    python py1_base_models.py    # sirf baselines
+    python py2_hybrid_models.py  # sirf hybrids + final summary (py1 ke baad)
 
 Data files must be placed in data/ first:
     data/gold_clean.csv
@@ -30,9 +34,9 @@ from __future__ import annotations
 import shutil
 import time
 
-import pandas as pd
-
-from src import evaluate, make_figures, prepare_data, train
+import py1_base_models
+import py2_hybrid_models
+from src import make_figures, prepare_data, train
 
 
 def _clean_outputs() -> None:
@@ -49,39 +53,17 @@ def main() -> None:
     t0 = time.perf_counter()
 
     print("=" * 72)
-    print("ORIEON — Gold Price Prediction (GRN-MLP Ensemble, 4-experiment ablation)")
+    print("ORIEON — Gold Price Prediction (Hybrid GRN-MLP, 4-experiment ablation)")
     print("=" * 72)
 
     print("\n[0/3] Cleaning previous outputs")
     _clean_outputs()
 
-    print("\n[1/3] Data preparation")
-    df, _ = prepare_data.prepare()
+    print("\n[1/3] File 1 — baseline models")
+    py1_base_models.main()
 
-    print("\n[2/3] Experiments (4 feature modes x 5 models)")
-    tables = []
-    for exp_name, feats in prepare_data.EXPERIMENTS.items():
-        print("\n" + "-" * 72)
-        print(f"EXPERIMENT {exp_name}: {len(feats)} features -> {feats}")
-        print("-" * 72)
-        exp_dir = train.RESULTS_DIR / exp_name
-        table = train.run_experiment(df, feats, results_dir=exp_dir)
-        table.insert(0, "Experiment", exp_name)
-        table.insert(1, "n_features", len(feats))
-        tables.append(table)
-
-    # --- Single wide summary CSV: rows = models (fixed protocol order),
-    #     column blocks = one metrics group per experiment. Comparison easy.
-    METRICS = ["MAE", "MSE", "RMSE", "R2", "MAPE", "DirAcc", "DM_p_vs_hybrid"]
-    wide = pd.DataFrame({"Model": evaluate.MODEL_ORDER})
-    for exp_name, table in zip(prepare_data.EXPERIMENTS, tables):
-        t = table.set_index("Model")
-        for m in METRICS:
-            wide[f"{exp_name}_{m}"] = wide["Model"].map(t[m]).round(4)
-    out = train.RESULTS_DIR / "results_all_experiments.csv"
-    wide.to_csv(out, index=False)
-    print(f"\n[summary] wrote {out}")
-    print(wide.to_string(index=False))
+    print("\n[2/3] File 2 — hybrid models + final summary")
+    py2_hybrid_models.main()
 
     print("\n[3/3] Figures")
     make_figures.make_all()

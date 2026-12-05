@@ -60,19 +60,22 @@ gold/macro relevance vocabulary and aggregated per trading day (see
   layer weighs the GRN and MLP branch outputs for each time step, producing an
   adaptive final forecast.
 
-Implementation: `src/models.py` (`GLU`, `GRNBlock`, `GRNMLPEnsemble`).
+Implementation: `src/models.py` (`GLU`, `GRNBlock`, `HybridGRNMLP`,
+`HybridGRNLSTM`).
 
-## Benchmark Models
+## Models (protocol order)
 
-1. Long Short-Term Memory (LSTM)
-2. LightGBM (LGBM)
-3. Random Forest (RF)
-4. ARIMA (rolling one-step-ahead, order by AIC on training rows only)
-5. Multi-Layer Perceptron (MLP)
-6. Gated Residual Network (GRN) — standalone
+**File 1 — baselines** (`py1_base_models.py`):
+1. ARIMA (`auto_arima`, rolling one-step-ahead, order by AIC on fit rows)
+2. Random Forest (RF)
+3. LightGBM (LGBM)
+4. MLP
+5. LSTM
+6. GRN
 
-Proposed hybrids: **Hybrid-GRN-MLP** (GRN + MLP, learned gate) and
-**Hybrid-GRN-LSTM** (GRN + LSTM, learned gate).
+**File 2 — hybrids** (`py2_hybrid_models.py`):
+1. Hybrid-GRN-MLP (proposed; learned gate)
+2. Hybrid-GRN-LSTM
 
 ## Feature Engineering (lags)
 
@@ -99,18 +102,25 @@ sentiment dynamics.
 
 ## Evaluation Metrics
 
-RMSE, MAE, MAPE, R² and directional accuracy — always computed on the
-**price scale** from saved prediction arrays — plus a **Diebold–Mariano test**
-of every model against the proposed hybrid (p < 0.05 = significant).
+MAE, MSE, RMSE, R² and MAPE — always computed on the **price scale** from
+saved prediction arrays — plus a **Diebold–Mariano test** of every model
+against the proposed hybrid (p < 0.05 = significant).
 
 ## Methodological notes (leakage control)
 
 - Models predict the **next-day closing price** directly from raw, lagged
   inputs (price / macro / sentiment values as-is, lags 1–20 days).
-- No scaling is applied anywhere; the split is chronological 80/20,
-  never shuffled; the last 15% of training rows form a validation set.
+- Neural models (MLP, LSTM, GRN, hybrids) use a StandardScaler fit on
+  **training rows only**; tree models need no scaling. The split is
+  chronological 80/20, never shuffled; the last 15% of training rows form
+  a validation set.
 - Neural models use **validation-based early stopping** (patience 10, max 100
   epochs); test data is never used for any selection.
+- ARIMA order (p,d,q) is chosen by `auto_arima` (AIC, stepwise) on the fit
+  rows only; since ARIMA uses only the price series, it is run once and its
+  predictions are shared across experiments.
+- Known limitation: tree models cannot extrapolate beyond the training
+  price range (674 of 1,007 test targets lie above the training maximum).
 
 ## Repository layout
 
@@ -118,11 +128,13 @@ of every model against the proposed hybrid (p < 0.05 = significant).
 ORIEON/
 ├── README.md
 ├── requirements.txt        # pinned versions, Python 3.10–3.12
-├── run_all.py              # one command: data -> 4 experiments x 5 models -> table + figures
+├── run_all.py              # one command: File 1 + File 2 + figures
+├── py1_base_models.py      # File 1: ARIMA, RandomForest, LightGBM, MLP, LSTM, GRN
+├── py2_hybrid_models.py    # File 2: Hybrid-GRN-MLP, Hybrid-GRN-LSTM + DM test + wide table
 ├── src/
-│   ├── prepare_data.py     # relevance filter + daily sentiment aggregation + 4 feature modes
-│   ├── models.py           # MLP, LSTM (benchmarks), GRN-MLP Ensemble (proposed)
-│   ├── train.py            # shared training loop (early stopping, fixed protocol)
+│   ├── prepare_data.py     # relevance filter + daily sentiment aggregation + lag table
+│   ├── models.py           # MLP, LSTM, GRN (benchmarks), Hybrid-GRN-MLP/LSTM (proposed)
+│   ├── train.py            # shared training loop, scaling, auto-ARIMA, tree/neural helpers
 │   ├── evaluate.py         # metrics + prediction saving + results tables
 │   └── make_figures.py     # loss curves, RMSE/R2 comparisons, prediction line graphs
 ├── data/                   # gold_clean.csv and news_with_scores.csv
@@ -140,18 +152,19 @@ pip install -r requirements.txt
 python run_all.py
 ```
 
-On Colab (torch/CUDA preinstalled) only LightGBM is needed:
+On Colab (torch/CUDA preinstalled) only these are needed:
 
 ```python
-!pip install -q lightgbm
+!pip install -q lightgbm pmdarima
 !python run_all.py
 ```
 
 ## Outputs
 
-- `results/results_all_experiments.csv` — **single wide table**: rows = 6
-  models (fixed order: LSTM, LightGBM, RandomForest, MLP, GRN,
-  Ensemble-GRN-MLP), column blocks = MAE/MSE/RMSE/R²/MAPE per experiment
+- `results/results_all_experiments.csv` — **single wide table**: rows = 8
+  models (fixed order: ARIMA, RandomForest, LightGBM, MLP, LSTM, GRN,
+  Hybrid-GRN-MLP, Hybrid-GRN-LSTM), column blocks = MAE/MSE/RMSE/R²/MAPE
+  per experiment
 - `results/<Exp>/test_results.csv` — per-experiment table (same model order)
 - `results/<Exp>/*_test_predictions.csv` — saved test predictions per model
 - `figures/training_loss_curves.png` — per-experiment training curves
