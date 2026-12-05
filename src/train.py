@@ -5,7 +5,10 @@ Same environment for all models:
     series only, as its design requires)
   - same train / validation / test rows (chronological 80/20; the last 15%
     of the training rows form the validation set)
-  - same target: the next-day closing price in USD (raw prices, no log)
+  - same target: the next-day price CHANGE in USD (delta = tomorrow's
+    close − today's close; a plain difference, not a log-return). Final
+    forecast = today's close + predicted delta; all metrics on the price
+    scale
   - StandardScaler fit on TRAINING rows only, applied to neural models
     (MLP, LSTM, GRN, hybrids). Tree models do not need scaling.
   - no extra tuning for any single model
@@ -37,7 +40,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from . import evaluate
 from .models import (LSTMModel, MLP, GRNModel, HybridGRNMLP, HybridGRNLSTM,
                      count_parameters, N_LAGS)
-from .prepare_data import PRICE_TARGET, lag_columns, split_indices
+from .prepare_data import PRICE_TARGET, DELTA_TARGET, lag_columns, split_indices
 
 SEED = 42
 EPOCHS = 100        # max epochs (early stopping decides the real stop)
@@ -72,16 +75,17 @@ def fit_split(n_train: int) -> int:
 # Scaling (fit on TRAINING rows only) — neural models only; trees stay raw
 # ---------------------------------------------------------------------------
 def scale_data(df: pd.DataFrame, features: list[str]):
-    """StandardScaler for inputs and for the price target, fit on TRAINING
-    rows only. Returns raw + scaled matrices and the fitted scalers."""
+    """StandardScaler for inputs and for the DELTA target (price change in
+    USD), fit on TRAINING rows only. Returns raw + scaled matrices and the
+    fitted scalers."""
     n_train, _ = split_indices(df)
     x_scaler = StandardScaler().fit(df[features].iloc[:n_train])
-    y_scaler = StandardScaler().fit(df[[PRICE_TARGET]].iloc[:n_train])
+    y_scaler = StandardScaler().fit(df[[DELTA_TARGET]].iloc[:n_train])
 
     X_raw = df[features].values.astype(np.float32)
-    y_raw = df[PRICE_TARGET].values.astype(np.float32)
+    y_raw = df[DELTA_TARGET].values.astype(np.float32)
     X_scaled = x_scaler.transform(df[features]).astype(np.float32)
-    y_scaled = y_scaler.transform(df[[PRICE_TARGET]]).astype(np.float32).ravel()
+    y_scaled = y_scaler.transform(df[[DELTA_TARGET]]).astype(np.float32).ravel()
     return {"X_raw": X_raw, "y_raw": y_raw,
             "X_scaled": X_scaled, "y_scaled": y_scaled,
             "x_scaler": x_scaler, "y_scaler": y_scaler, "n_train": n_train}
@@ -101,10 +105,11 @@ def load_scalers(results_dir: Path) -> dict:
     return joblib.load(results_dir / "scalers.joblib")
 
 
-def to_price(scaled_pred, y_scaler):
-    """scaled price -> original USD price (y_test is never scaled)."""
-    return y_scaler.inverse_transform(
-        np.asarray(scaled_pred).reshape(-1, 1)).ravel()
+def to_price(scaled_delta, y_scaler, close_today):
+    """scaled delta prediction -> USD price: Close_today + unscaled delta."""
+    delta = y_scaler.inverse_transform(
+        np.asarray(scaled_delta).reshape(-1, 1)).ravel()
+    return np.asarray(close_today, dtype=float) + delta
 
 
 # ---------------------------------------------------------------------------
@@ -183,9 +188,10 @@ def predict_torch(model: torch.nn.Module, X: np.ndarray) -> np.ndarray:
 
 
 def _finish_neural(name, model, seconds, Xte_scaled, dates_te, actual_te,
-                   y_scaler, results_dir=RESULTS_DIR):
-    """Predict on scaled test inputs, inverse-transform to USD, save."""
-    pred = to_price(predict_torch(model, Xte_scaled), y_scaler)
+                   y_scaler, close_te, results_dir=RESULTS_DIR):
+    """Predict scaled delta on test inputs, convert to USD price
+    (today's close + delta), save."""
+    pred = to_price(predict_torch(model, Xte_scaled), y_scaler, close_te)
     evaluate.save_predictions(name, dates_te, actual_te, pred, results_dir)
     return {"name": name, "n_params": count_parameters(model),
             "train_seconds": seconds}
@@ -289,13 +295,16 @@ def experiment_context(df: pd.DataFrame, variables: list[str]):
         "n_train": n_train, "n_fit": n_fit,
         "dates_te": df["Date"].iloc[n_train:],
         "actual": df[PRICE_TARGET].iloc[n_train:].values,
+        "close_te": df["Gold_Close"].iloc[n_train:].values.astype(float),
         "data": data,
     }
     return ctx
 
 
 def train_trees(ctx, results_dir: Path):
-    """RandomForest + LightGBM on RAW values (scaling zaroori nahi)."""
+    """RandomForest + LightGBM on RAW values (scaling zaroori nahi).
+    They predict the price CHANGE; final price = today's close + delta,
+    so trees no longer need to extrapolate beyond the training range."""
     data, n_fit, n_train = ctx["data"], ctx["n_fit"], ctx["n_train"]
     Xfit, yfit = data["X_raw"][:n_fit], data["y_raw"][:n_fit]
     Xte = data["X_raw"][n_train:]
@@ -305,7 +314,7 @@ def train_trees(ctx, results_dir: Path):
         t0 = time.perf_counter()
         est.fit(Xfit, yfit)
         seconds = time.perf_counter() - t0
-        pred = est.predict(Xte)  # already raw USD
+        pred = ctx["close_te"] + est.predict(Xte)  # delta -> USD price
         evaluate.save_predictions(name, ctx["dates_te"], ctx["actual"], pred,
                                   results_dir)
         records.append({"name": name, "n_params": None,
@@ -314,7 +323,8 @@ def train_trees(ctx, results_dir: Path):
 
 
 def train_neural(ctx, registry, results_dir: Path):
-    """Neural models on SCALED values; predictions inverse-transformed."""
+    """Neural models on SCALED values; predicted deltas are converted back
+    to USD prices (today's close + delta)."""
     data, n_fit, n_train = ctx["data"], ctx["n_fit"], ctx["n_train"]
     Xfit = data["X_scaled"][:n_fit]
     yfit = data["y_scaled"][:n_fit]
@@ -328,7 +338,8 @@ def train_neural(ctx, registry, results_dir: Path):
                                         LR, results_dir)
         records.append(_finish_neural(name, model, seconds, Xte,
                                       ctx["dates_te"], ctx["actual"],
-                                      data["y_scaler"], results_dir))
+                                      data["y_scaler"], ctx["close_te"],
+                                      results_dir))
     return records
 
 

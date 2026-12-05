@@ -12,8 +12,10 @@ Lags (made with shift(), so only past data is used — no leakage):
   - every variable gets lags 1, 2, 3, 5, 10, 20 days
   - rows with missing lag values are dropped
 
-Target: next-day closing price (y_close_t1) in USD — models predict the
-price directly; evaluation is on the price scale.
+Target: models are trained on the next-day price CHANGE in USD
+(y_delta_t1 = tomorrow's close − today's close — a plain difference, not a
+log-return). The final forecast is today's close + predicted change, and
+ALL evaluation is on the price scale (y_close_t1).
 
 Ablation experiments (variable groups; each expands to its 6 lag columns):
   E1_Price     — gold only                    (1 variable  -> 6 lag columns)
@@ -54,7 +56,8 @@ ALL_VARS = MACRO_VARS + SENT_VARS               # 15
 LAGS = (1, 2, 3, 5, 10, 20)
 N_LAGS = len(LAGS)
 
-PRICE_TARGET = "y_close_t1"   # next-day close — the prediction target (USD)
+PRICE_TARGET = "y_close_t1"   # next-day close — the EVALUATION target (USD)
+DELTA_TARGET = "y_delta_t1"   # next-day price CHANGE (USD) — the TRAINING target
 
 # Ablation study: 4 incremental variable modes (paper protocol).
 EXPERIMENTS = {
@@ -144,9 +147,15 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
     # 8. News_Count_Log = log1p(News_Count).
     df["News_Count_Log"] = np.log1p(df["News_Count"])
 
-    # 9. Target: next-day closing price (raw USD, no transforms).
+    # 9. Targets: next-day close (evaluation) and next-day price CHANGE
+    #    (training). Delta = y_close_t1 - Gold_Close — plain USD difference
+    #    (no log, no returns). Models learn the change; the final forecast
+    #    is today's close + predicted change, so predictions stay anchored
+    #    to the current price level even when test prices move far above
+    #    the training range.
     if PRICE_TARGET not in df.columns:
         df[PRICE_TARGET] = df["Gold_Close"].shift(-1)
+    df[DELTA_TARGET] = df[PRICE_TARGET] - df["Gold_Close"]
 
     # 10. Lagged feature table (shift => past data only, no leakage).
     for var in ALL_VARS:
@@ -154,7 +163,7 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
             df[f"{var}_lag{lag}"] = df[var].shift(lag)
 
     all_lag_cols = lag_columns(ALL_VARS)
-    out = df[["Date", "Gold_Close", PRICE_TARGET] + all_lag_cols].copy()
+    out = df[["Date", "Gold_Close", PRICE_TARGET, DELTA_TARGET] + all_lag_cols].copy()
 
     # 11. Drop rows with missing lag values (first ~20 rows).
     before = len(out)
@@ -162,7 +171,7 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
 
     # 12. Sanity checks.
     assert len(all_lag_cols) == len(set(all_lag_cols)), "duplicate lag columns"
-    nan_counts = out[all_lag_cols + [PRICE_TARGET]].isna().sum()
+    nan_counts = out[all_lag_cols + [PRICE_TARGET, DELTA_TARGET]].isna().sum()
     assert int(nan_counts.sum()) == 0, f"NaN found:\n{nan_counts[nan_counts > 0]}"
 
     info = {
@@ -172,7 +181,8 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
         "n_lag_columns_total": len(all_lag_cols),
         "experiments": {k: {"variables": v, "n_lag_columns": len(lag_columns(v))}
                         for k, v in EXPERIMENTS.items()},
-        "target": PRICE_TARGET,
+        "target": DELTA_TARGET,
+        "evaluation_target": PRICE_TARGET,
         "n_rows_total": int(len(out)),
         "n_rows_dropped_for_lags": int(before - len(out)),
         "date_range": [str(out["Date"].min().date()), str(out["Date"].max().date())],

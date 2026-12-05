@@ -52,7 +52,7 @@ def main() -> None:
         ctx["data"]["X_scaled"] = scalers["x_scaler"].transform(
             df[ctx["features"]]).astype("float32")
         ctx["data"]["y_scaled"] = scalers["y_scaler"].transform(
-            df[[prepare_data.PRICE_TARGET]]).astype("float32").ravel()
+            df[[prepare_data.DELTA_TARGET]]).astype("float32").ravel()
 
         # 1-2. Hybrids: Hybrid-GRN-MLP first, then Hybrid-GRN-LSTM.
         hybrid_records = train.train_neural(ctx, train.hybrid_registry,

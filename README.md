@@ -108,8 +108,11 @@ against the proposed hybrid (p < 0.05 = significant).
 
 ## Methodological notes (leakage control)
 
-- Models predict the **next-day closing price** directly from raw, lagged
-  inputs (price / macro / sentiment values as-is, lags 1–20 days).
+- Models are trained on the **next-day price change** in USD
+  (`delta = tomorrow's close − today's close` — a plain difference, no log,
+  no returns); the final forecast is `today's close + predicted delta`, so
+  predictions stay anchored to the current price level. All metrics are
+  computed on the **price scale**.
 - Neural models (MLP, LSTM, GRN, hybrids) use a StandardScaler fit on
   **training rows only**; tree models need no scaling. The split is
   chronological 80/20, never shuffled; the last 15% of training rows form
@@ -119,8 +122,9 @@ against the proposed hybrid (p < 0.05 = significant).
 - ARIMA order (p,d,q) is chosen by `auto_arima` (AIC, stepwise) on the fit
   rows only; since ARIMA uses only the price series, it is run once and its
   predictions are shared across experiments.
-- Known limitation: tree models cannot extrapolate beyond the training
-  price range (674 of 1,007 test targets lie above the training maximum).
+- Tree models predict the price change too, so they no longer need to
+  extrapolate beyond the training price range (674 of 1,007 test targets
+  lie above the training maximum).
 
 ## Repository layout
 
