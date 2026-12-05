@@ -116,12 +116,12 @@ def to_price(scaled_delta, y_scaler, close_today):
 # Shared neural training loop (validation-based early stopping)
 # ---------------------------------------------------------------------------
 def train_torch(name: str, model: torch.nn.Module, Xfit, yfit, Xval, yval,
-                lr: float, results_dir: Path = RESULTS_DIR,
+                lr: float, results_dir: Path | None = RESULTS_DIR,
                 epochs: int = EPOCHS, wd: float = WEIGHT_DECAY):
-    """AdamW, MSE on the scaled price target, clip 1.0, up to `epochs` epochs
+    """AdamW, MSE on the scaled delta target, clip 1.0, up to `epochs` epochs
     with early stopping on validation MSE (patience 10). The
     best-validation-epoch weights are restored, used, and saved.
-    Test data is never touched."""
+    Test data is never touched. results_dir=None skips saving."""
     set_seed()
     model = model.to(DEVICE)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
@@ -165,15 +165,16 @@ def train_torch(name: str, model: torch.nn.Module, Xfit, yfit, Xval, yval,
     if best_state is not None:
         model.load_state_dict(best_state)  # restore best-validation weights
 
-    results_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), results_dir / f"{name}.pt")
-    with open(results_dir / f"{name}_history.json", "w") as f:
-        json.dump({"model": name, "lr": lr, "max_epochs": epochs,
-                   "best_epoch": best_epoch, "best_val_mse": best_val,
-                   "weight_decay": wd,
-                   "batch_size": BATCH_SIZE, "seed": SEED,
-                   "device": str(DEVICE), "train_loss": history,
-                   "val_loss": val_history}, f, indent=2)
+    if results_dir is not None:
+        results_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(model.state_dict(), results_dir / f"{name}.pt")
+        with open(results_dir / f"{name}_history.json", "w") as f:
+            json.dump({"model": name, "lr": lr, "max_epochs": epochs,
+                       "best_epoch": best_epoch, "best_val_mse": best_val,
+                       "weight_decay": wd,
+                       "batch_size": BATCH_SIZE, "seed": SEED,
+                       "device": str(DEVICE), "train_loss": history,
+                       "val_loss": val_history}, f, indent=2)
     return model, history, seconds
 
 

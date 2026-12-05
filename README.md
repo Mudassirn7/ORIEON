@@ -135,10 +135,12 @@ ORIEON/
 ├── run_all.py              # one command: File 1 + File 2 + figures
 ├── py1_base_models.py      # File 1: ARIMA, RandomForest, LightGBM, MLP, LSTM, GRN
 ├── py2_hybrid_models.py    # File 2: Hybrid-GRN-MLP, Hybrid-GRN-LSTM + DM test + wide table
+├── py3_walkforward.py      # File 3: 10-fold expanding-window walk-forward validation
 ├── src/
 │   ├── prepare_data.py     # relevance filter + daily sentiment aggregation + lag table
 │   ├── models.py           # MLP, LSTM, GRN (benchmarks), Hybrid-GRN-MLP/LSTM (proposed)
 │   ├── train.py            # shared training loop, scaling, auto-ARIMA, tree/neural helpers
+│   ├── walkforward.py      # 10-fold expanding-window engine (fold loop, reporting)
 │   ├── evaluate.py         # metrics + prediction saving + results tables
 │   └── make_figures.py     # loss curves, RMSE/R2 comparisons, prediction line graphs
 ├── data/                   # gold_clean.csv and news_with_scores.csv
@@ -176,5 +178,20 @@ On Colab (torch/CUDA preinstalled) only these are needed:
   experiment comparison bars
 - `figures/predictions/<Exp>/<Model>.png` — actual vs predicted, per model
   (separate)
+
+## Walk-forward validation (File 3)
+
+`python py3_walkforward.py` runs the 10-fold expanding-window protocol:
+fold k uses the first k×10% of rows with a chronological 80/20 split
+inside (fold 10 = the original split). Fresh model + fresh scalers per
+fold; auto_arima re-run per fold; same folds for all 8 models.
+
+- `results/walkforward/<Exp>/fold_summary.csv` — model × fold metrics
+- `results/walkforward/<Exp>/fold_rmse_pivot.csv` — fold-wise RMSE
+  (mean ± std) per model
+- `results/walkforward/walkforward_summary.csv` — mean ± std per model ×
+  experiment
+- `results/walkforward/walkforward_dm.csv` — DM p-value vs Hybrid-GRN-MLP
+  per fold
 - `figures/predictions/<Exp>_combined.png` — all models vs actual, per
   experiment (combined)
