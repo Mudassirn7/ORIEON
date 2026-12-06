@@ -8,15 +8,16 @@ static models assign fixed weights to input features, failing to adapt during
 sudden market shocks.
 
 This repository implements a **Hybrid Gated Residual Network and Multi-Layer
-Perceptron (GRN-MLP) Ensemble** for gold price forecasting using **15 features**
-(1 base price + 6 external macroeconomic features + 8 sentiment features),
-alongside a comprehensive **ablation study** and benchmark comparisons against
-standard machine learning and deep learning models.
+Perceptron (GRN-MLP) Ensemble** for gold price forecasting using **25 features**
+(6 gold price/trend/volatility + 9 macro & macro-trend + 10 sentiment &
+smoothed-sentiment features), alongside a comprehensive **ablation study** and
+benchmark comparisons against standard machine learning and deep learning
+models.
 
 > **Status:** no numbers in this repository are pre-computed. Every table and
 > figure is produced by running `python run_all.py`.
 
-## Dataset & Feature Description (15 Features)
+## Dataset & Feature Description (25 Features)
 
 ### 1. Base & External Macroeconomic Features (7)
 
@@ -30,18 +31,36 @@ standard machine learning and deep learning models.
 | 6 | `VIX` | CBOE Volatility Index (market fear gauge) |
 | 7 | `SP500` | S&P 500 stock market index |
 
-### 2. Multi-Dimensional Sentiment Features (8)
+### 2. Engineered Trend & Volatility Features (8)
+
+Computed on raw values, then lagged like everything else (`shift()` — no
+leakage):
 
 | # | Feature | Description |
 |---|---------|-------------|
-| 8 | `Sentiment_Mean` | Daily average sentiment score of gold-related news |
-| 9 | `Sentiment_Std` | Std of sentiment scores (headline disagreement) |
-| 10 | `Sentiment_Min` | Most negative headline sentiment score of the day |
-| 11 | `Sentiment_Max` | Most positive headline sentiment score of the day |
-| 12 | `Positive_Ratio` | Proportion of positive news headlines |
-| 13 | `Negative_Ratio` | Proportion of negative news headlines |
-| 14 | `News_Available` | 1 if gold-related news is available, else 0 |
-| 15 | `News_Count_Log` | Log-transformed daily news volume: log(1 + count) |
+| 8 | `Gold_MA5` | 5-day moving average of Gold_Close |
+| 9 | `Gold_MA10` | 10-day moving average of Gold_Close |
+| 10 | `Gold_MA20` | 20-day moving average of Gold_Close |
+| 11 | `Gold_Vol10` | 10-day rolling std of daily gold price change |
+| 12 | `Gold_Vol20` | 20-day rolling std of daily gold price change |
+| 13 | `DXY_MA5` | 5-day trend mean of the Dollar Index |
+| 14 | `Silver_MA5` | 5-day trend mean of Silver |
+| 15 | `CrudeOil_MA5` | 5-day trend mean of Crude Oil |
+
+### 3. Multi-Dimensional Sentiment Features (10)
+
+| # | Feature | Description |
+|---|---------|-------------|
+| 16 | `Sentiment_Mean` | Daily average sentiment score of gold-related news |
+| 17 | `Sentiment_Std` | Std of sentiment scores (headline disagreement) |
+| 18 | `Sentiment_Min` | Most negative headline sentiment score of the day |
+| 19 | `Sentiment_Max` | Most positive headline sentiment score of the day |
+| 20 | `Positive_Ratio` | Proportion of positive news headlines |
+| 21 | `Negative_Ratio` | Proportion of negative news headlines |
+| 22 | `News_Available` | 1 if gold-related news is available, else 0 |
+| 23 | `News_Count_Log` | Log-transformed daily news volume: log(1 + count) |
+| 24 | `Sentiment_Mean_MA3` | 3-day smoothed sentiment (rolling mean) |
+| 25 | `Sentiment_Mean_MA7` | 7-day smoothed sentiment (rolling mean) |
 
 Sentiment scores come from FinBERT-scored headlines, filtered by a fixed
 gold/macro relevance vocabulary and aggregated per trading day (see
@@ -77,11 +96,17 @@ Implementation: `src/models.py` (`GLU`, `GRNBlock`, `HybridGRNMLP`,
 1. Hybrid-GRN-MLP (proposed; learned gate)
 2. Hybrid-GRN-LSTM
 
+**Ensemble** (built automatically from saved predictions):
+- Ensemble-Avg — simple average of the five neural forecasts (MLP, LSTM,
+  GRN, Hybrid-GRN-MLP, Hybrid-GRN-LSTM), evaluated like every other model
+
 ## Feature Engineering (lags)
 
 - Inputs are **raw values** (no log, no returns, no standardization):
-  Gold_Close, DXY, Silver, CrudeOil, UST10Y, VIX, SP500 and the 8 sentiment
-  features, all used as-is.
+  Gold_Close, DXY, Silver, CrudeOil, UST10Y, VIX, SP500, the 8 sentiment
+  features, and the engineered trend/volatility features (gold moving
+  averages 5/10/20, gold volatility 10/20, macro 5-day trend means,
+  sentiment 3/7-day smoothing), all used as-is.
 - Every variable gets lags 1, 2, 3, 5, 10 and 20 days, built with `shift()`
   (past data only — no leakage); rows with missing lag values are dropped.
 - Target: the **next-day closing price** in USD. All models read the same
@@ -91,10 +116,10 @@ Implementation: `src/models.py` (`GLU`, `GRNBlock`, `HybridGRNMLP`,
 
 | Experiment | Variables | Lag columns |
 |---|---|---|
-| **E1 — Price Only** | gold | 6 |
-| **E2 — Macro** | gold + 6 macro | 42 |
-| **E3 — Sentiment** | gold + 8 sentiment | 54 |
-| **E4 — All** | all 15 variables | 90 |
+| **E1 — Price Only** | gold price/trend/volatility block | 36 |
+| **E2 — Macro** | E1 + 6 macro + 3 macro trend means | 90 |
+| **E3 — Sentiment** | E1 + 10 sentiment variables | 96 |
+| **E4 — All** | all 25 variables | 150 |
 
 The error reduction (RMSE, MAE, MAPE) between **E2 (Macro)** and
 **E4 (All)** directly quantifies the contribution of multi-dimensional
@@ -119,6 +144,11 @@ against the proposed hybrid (p < 0.05 = significant).
   a validation set.
 - Neural models use **validation-based early stopping** (patience 10, max 100
   epochs); test data is never used for any selection.
+- **A1/A2 hybrid warm start:** each hybrid's GRN branch is initialized from
+  the pretrained standalone GRN, frozen for 10 epochs, then fine-tuned at
+  lr=1e-4 (heads keep lr=1e-3).
+- **A5 seed averaging:** every neural model is trained with 3 seeds
+  (42, 7, 123) and its predictions are averaged.
 - ARIMA order (p,d,q) is chosen by `auto_arima` (AIC, stepwise) on the fit
   rows only; since ARIMA uses only the price series, it is run once and its
   predictions are shared across experiments.
@@ -167,10 +197,10 @@ On Colab (torch/CUDA preinstalled) only these are needed:
 
 ## Outputs
 
-- `results/results_all_experiments.csv` — **single wide table**: rows = 8
+- `results/results_all_experiments.csv` — **single wide table**: rows = 9
   models (fixed order: ARIMA, RandomForest, LightGBM, MLP, LSTM, GRN,
-  Hybrid-GRN-MLP, Hybrid-GRN-LSTM), column blocks = MAE/MSE/RMSE/R²/MAPE
-  per experiment
+  Hybrid-GRN-MLP, Hybrid-GRN-LSTM, Ensemble-Avg), column blocks =
+  MAE/MSE/RMSE/R²/MAPE per experiment
 - `results/<Exp>/test_results.csv` — per-experiment table (same model order)
 - `results/<Exp>/*_test_predictions.csv` — saved test predictions per model
 - `figures/training_loss_curves.png` — per-experiment training curves
@@ -184,7 +214,9 @@ On Colab (torch/CUDA preinstalled) only these are needed:
 `python py3_walkforward.py` runs the 10-fold expanding-window protocol:
 fold k uses the first k×10% of rows with a chronological 80/20 split
 inside (fold 10 = the original split). Fresh model + fresh scalers per
-fold; auto_arima re-run per fold; same folds for all 8 models.
+fold; auto_arima re-run per fold; same folds for all 8 base/hybrid models;
+the five neural forecasts are additionally averaged into Ensemble-Avg each
+fold.
 
 - `results/walkforward/<Exp>/fold_summary.csv` — model × fold metrics
 - `results/walkforward/<Exp>/fold_rmse_pivot.csv` — fold-wise RMSE

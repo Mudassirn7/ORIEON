@@ -1,12 +1,18 @@
 """ORIEON data preparation — Gold Price Forecasting (Hybrid GRN-MLP project).
 
-Reads data/gold_clean.csv and data/news_with_scores.csv, builds the 15-variable
-daily dataset with news-sentiment aggregation, and builds the LAGGED feature
-table used by all models.
+Reads data/gold_clean.csv and data/news_with_scores.csv, builds the 25-variable
+daily dataset with news-sentiment aggregation and engineered features, and
+builds the LAGGED feature table used by all models.
 
 Inputs are RAW values (no log, no returns, no standardization):
   - Gold_Close, DXY, Silver, CrudeOil, UST10Y, VIX, SP500 as-is
   - the 8 sentiment features as-is
+  - engineered features (computed on raw values, then lagged like everything
+    else — shift() guarantees no leakage):
+      B1  gold moving averages:        Gold_MA5, Gold_MA10, Gold_MA20
+      B2  gold volatility (rolling std of daily change): Gold_Vol10, Gold_Vol20
+      B4  sentiment smoothing:         Sentiment_Mean_MA3, Sentiment_Mean_MA7
+      +   5-day macro trend means:     DXY_MA5, Silver_MA5, CrudeOil_MA5
 
 Lags (made with shift(), so only past data is used — no leakage):
   - every variable gets lags 1, 2, 3, 5, 10, 20 days
@@ -18,10 +24,10 @@ log-return). The final forecast is today's close + predicted change, and
 ALL evaluation is on the price scale (y_close_t1).
 
 Ablation experiments (variable groups; each expands to its 6 lag columns):
-  E1_Price     — gold only                    (1 variable  -> 6 lag columns)
-  E2_Macro     — gold + 6 macro indicators    (7 variables -> 42 columns)
-  E3_Sentiment — gold + 8 sentiment variables (9 variables -> 54 columns)
-  E4_All       — all 15 variables             (15 variables -> 90 columns)
+  E1_Price     — gold price block              (6 variables  -> 36 columns)
+  E2_Macro     — E1 + 6 macro + 3 macro trends (15 variables -> 90 columns)
+  E3_Sentiment — E1 + 10 sentiment variables   (16 variables -> 96 columns)
+  E4_All       — all 25 variables              (25 variables -> 150 columns)
 
 Runnable standalone:  python -m src.prepare_data
 """
@@ -47,11 +53,19 @@ SENTIMENT_FEATURES = [
     "Positive_Ratio", "Negative_Ratio", "News_Available", "News_Count_Log",
 ]
 
-# Raw market variables used as-is (no log, no returns, no standardization).
-PRICE_VARS = ["Gold_Close"]                     # 1
-MACRO_VARS = BASE_RAW                           # 7 (gold + 6 macro)
-SENT_VARS = SENTIMENT_FEATURES                  # 8
-ALL_VARS = MACRO_VARS + SENT_VARS               # 15
+# Engineered features (computed on raw values, then lagged like everything
+# else — shift() guarantees no leakage):
+#   B1: gold moving averages (5, 10, 20 days)
+#   B2: gold volatility — rolling std of daily price change (10, 20 days)
+#   B4: sentiment smoothing — 3/7-day rolling mean of Sentiment_Mean
+PRICE_VARS = ["Gold_Close", "Gold_MA5", "Gold_MA10", "Gold_MA20",
+              "Gold_Vol10", "Gold_Vol20"]                          # 6
+MACRO_VARS = BASE_RAW + ["Gold_MA5", "Gold_MA10", "Gold_MA20",
+                         "Gold_Vol10", "Gold_Vol20",
+                         "DXY_MA5", "Silver_MA5", "CrudeOil_MA5"]  # 7+8=15
+SENT_VARS = SENTIMENT_FEATURES + ["Sentiment_Mean_MA3",
+                                  "Sentiment_Mean_MA7"]            # 10
+ALL_VARS = MACRO_VARS + SENT_VARS                                  # 25
 
 LAGS = (1, 2, 3, 5, 10, 20)
 N_LAGS = len(LAGS)
@@ -146,6 +160,20 @@ def build_dataset(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, dict]:
 
     # 8. News_Count_Log = log1p(News_Count).
     df["News_Count_Log"] = np.log1p(df["News_Count"])
+
+    # 8b. Engineered features (raw scale; lagging happens in step 10, so
+    #     only past values enter the feature table):
+    #     B1 moving averages, B2 volatility of daily change, B4 sentiment
+    #     smoothing, plus 5-day macro trend means.
+    for w in (5, 10, 20):
+        df[f"Gold_MA{w}"] = df["Gold_Close"].rolling(w).mean()
+    gold_chg = df["Gold_Close"].diff()
+    df["Gold_Vol10"] = gold_chg.rolling(10).std()
+    df["Gold_Vol20"] = gold_chg.rolling(20).std()
+    for w in (3, 7):
+        df[f"Sentiment_Mean_MA{w}"] = df["Sentiment_Mean"].rolling(w).mean()
+    for c in ("DXY", "Silver", "CrudeOil"):
+        df[f"{c}_MA5"] = df[c].rolling(5).mean()
 
     # 9. Targets: next-day close (evaluation) and next-day price CHANGE
     #    (training). Delta = y_close_t1 - Gold_Close — plain USD difference

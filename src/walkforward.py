@@ -12,12 +12,14 @@ Rules (strictly followed):
   - no shuffling — time order is always preserved
   - auto_arima is re-run inside every fold (price-only; shared across
     experiments, like the single-split pipeline)
-  - all 8 models see the SAME folds — fair comparison
+  - all 8 base/hybrid models see the SAME folds — fair comparison
   - A5: every neural model is trained with 3 seeds per fold and its
     predictions are averaged (seed noise removed from the comparison)
   - A1+A2: each hybrid's GRN branch is warm-started from the fold's
     pretrained standalone GRN, frozen for 10 epochs, then fine-tuned at
     lr=1e-4 (heads keep lr=1e-3)
+  - D: per fold the five neural forecasts are averaged into Ensemble-Avg,
+    evaluated like every other model
 
 Outputs (results/walkforward/):
     <exp>/<model>_predictions.csv   fold, Date, actual, predicted
@@ -211,6 +213,14 @@ def run_walkforward(df: pd.DataFrame, results_dir: Path = WF_DIR,
                                           dates_te, actual,
                                           len(variables), k):
                 preds.append((rec["name"], p))
+
+            # Improvement D: per-fold simple average of the five neural
+            # forecasts -> Ensemble-Avg (evaluated like every other model).
+            member_preds = [p for name, p in preds
+                            if name in evaluate.ENSEMBLE_MEMBERS]
+            if len(member_preds) >= 2:
+                preds.append((evaluate.ENSEMBLE_NAME,
+                              np.mean(member_preds, axis=0)))
 
             # Per-model metrics for this fold + save predictions.
             exp_dir = results_dir / exp_name

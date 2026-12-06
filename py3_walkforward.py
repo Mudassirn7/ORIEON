@@ -6,8 +6,8 @@ Rules: fresh model per fold, scalers refit per fold (train rows only),
 validation from inside the train part, no shuffling, auto_arima re-run per
 fold, same folds for all 8 models.
 
-NOTE: slow (10 folds x 4 experiments x 8 models; auto_arima is the slow
-part). On Colab run it in its own cell, GPU on.
+NOTE: slow (10 folds x 4 experiments x 8 base/hybrid models + Ensemble-Avg;
+auto_arima is the slow part). On Colab run it in its own cell, GPU on.
 
 Usage:
     python py3_walkforward.py

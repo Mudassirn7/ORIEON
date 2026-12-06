@@ -20,11 +20,17 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = ROOT / "results"
 
 # Fixed protocol order for all results tables (comparison asaan ho).
-# File 1 (baselines) first, then File 2 (hybrids).
+# File 1 (baselines) first, then File 2 (hybrids), then the ensemble.
 MODEL_ORDER = ["ARIMA", "RandomForest", "LightGBM", "MLP", "LSTM", "GRN",
-               "Hybrid-GRN-MLP", "Hybrid-GRN-LSTM"]
+               "Hybrid-GRN-MLP", "Hybrid-GRN-LSTM", "Ensemble-Avg"]
 
 PROPOSED = "Hybrid-GRN-MLP"
+
+# Improvement D: simple average of the five neural models' forecasts.
+# Ensembles usually beat every single member; only members whose saved
+# prediction file exists are included.
+ENSEMBLE_MEMBERS = ["MLP", "LSTM", "GRN", "Hybrid-GRN-MLP", "Hybrid-GRN-LSTM"]
+ENSEMBLE_NAME = "Ensemble-Avg"
 
 
 def compute_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
@@ -73,6 +79,35 @@ def save_predictions(name: str, dates, actual, predicted,
     return out
 
 
+def build_ensemble(results_dir: Path = RESULTS_DIR) -> bool:
+    """Average the saved predictions of ENSEMBLE_MEMBERS (those present)
+    into Ensemble-Avg_test_predictions.csv. Returns True if written."""
+    frames = []
+    for name in ENSEMBLE_MEMBERS:
+        csv = results_dir / f"{name}_test_predictions.csv"
+        if csv.exists():
+            df = pd.read_csv(csv)[["Date", "predicted"]].rename(
+                columns={"predicted": name})
+            frames.append(df)
+    if len(frames) < 2:
+        return False
+    merged = frames[0]
+    for f in frames[1:]:
+        merged = merged.merge(f, on="Date", how="inner")
+    member_cols = [c for c in merged.columns if c != "Date"]
+    merged["predicted"] = merged[member_cols].mean(axis=1)
+    # actual values are identical across member files — take them from the
+    # first member so metrics stay on the same footing.
+    ref = pd.read_csv(
+        results_dir / f"{member_cols[0]}_test_predictions.csv")[["Date", "actual"]]
+    merged = merged.merge(ref, on="Date", how="left")
+    merged[["Date", "actual", "predicted"]].to_csv(
+        results_dir / f"{ENSEMBLE_NAME}_test_predictions.csv", index=False)
+    print(f"[evaluate] ensemble of {member_cols} -> "
+          f"{ENSEMBLE_NAME}_test_predictions.csv")
+    return True
+
+
 def load_saved_metrics(results_dir: Path = RESULTS_DIR) -> dict:
     """Recompute metrics from the saved CSVs (metrics always come from the
     saved arrays, per protocol)."""
@@ -106,9 +141,17 @@ def summarize(records: list[dict], results_dir: Path = RESULTS_DIR) -> pd.DataFr
     """Combined results table in the fixed protocol MODEL_ORDER, with
     parameter counts, training seconds and the DM p-value vs the proposed
     hybrid. `records` carry name/n_params/train_seconds; metrics are
-    recomputed from the saved prediction files."""
+    recomputed from the saved prediction files. Improvement D: the
+    Ensemble-Avg prediction file is (re)built here from the members' saved
+    files, so it always appears as the last row."""
+    build_ensemble(results_dir)
     metrics = load_saved_metrics(results_dir)
     dm = _dm_vs_proposed(results_dir)
+    names = {rec["name"] for rec in records}
+    records = list(records)
+    if ENSEMBLE_NAME in metrics and ENSEMBLE_NAME not in names:
+        records.append({"name": ENSEMBLE_NAME, "n_params": None,
+                        "train_seconds": None})
     rows = []
     for rec in records:
         ts = rec.get("train_seconds")
