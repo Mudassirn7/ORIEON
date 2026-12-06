@@ -13,6 +13,11 @@ Rules (strictly followed):
   - auto_arima is re-run inside every fold (price-only; shared across
     experiments, like the single-split pipeline)
   - all 8 models see the SAME folds — fair comparison
+  - A5: every neural model is trained with 3 seeds per fold and its
+    predictions are averaged (seed noise removed from the comparison)
+  - A1+A2: each hybrid's GRN branch is warm-started from the fold's
+    pretrained standalone GRN, frozen for 10 epochs, then fine-tuned at
+    lr=1e-4 (heads keep lr=1e-3)
 
 Outputs (results/walkforward/):
     <exp>/<model>_predictions.csv   fold, Date, actual, predicted
@@ -39,6 +44,8 @@ from .prepare_data import (ALL_VARS, DELTA_TARGET, EXPERIMENTS, PRICE_TARGET,
 
 N_FOLDS = 10
 TRAIN_WITHIN_FOLD = 0.8          # 80/20 inside each fold's data slice
+SEEDS = (42, 7, 123)             # A5: 3 seeds per fold, predictions averaged
+HYBRID_FREEZE_EPOCHS = 10        # A1: pretrained GRN frozen this many epochs
 ROOT = Path(__file__).resolve().parents[1]
 WF_DIR = ROOT / "results" / "walkforward"
 
@@ -113,25 +120,55 @@ def run_fold_trees(df, features, data, end, n_train, n_fit,
 
 
 def run_fold_neural(df, data, end, n_train, n_fit, dates_te, actual,
-                    registry, n_vars, tag):
-    """Fresh neural model per fold on SCALED values (delta target)."""
+                    n_vars, tag, seeds=SEEDS):
+    """A5: every neural model is trained FRESH per seed; predictions are
+    averaged across seeds. A1+A2 for hybrids: each hybrid's GRN branch is
+    initialized from THIS fold+seed's pretrained standalone GRN, frozen for
+    HYBRID_FREEZE_EPOCHS epochs, then fine-tuned at lr=1e-4."""
     close_te = df["Gold_Close"].iloc[n_train:end].values.astype(float)
     Xfit = data["X_scaled"][:n_fit]
     yfit = data["y_scaled"][:n_fit]
     Xval = data["X_scaled"][n_fit:n_train]
     yval = data["y_scaled"][n_fit:n_train]
     Xte = data["X_scaled"][n_train:end]
-    out = []
-    for name, build in registry(n_vars):
-        # fresh model, same seed — no weights carried over between folds
-        model, _, seconds = train.train_torch(
-            f"{name}_f{tag}", build(), Xfit, yfit, Xval, yval, train.LR,
-            results_dir=None)  # histories handled by caller if needed
-        pred = train.to_price(train.predict_torch(model, Xte),
-                              data["y_scaler"], close_te)
-        out.append(({"name": name, "n_params": train.count_parameters(model),
-                     "train_seconds": seconds}, pred))
-    return out
+
+    base = dict(train.base_neural_registry(n_vars))
+    hyb = dict(train.hybrid_registry(n_vars))
+    seed_preds = {name: [] for name in list(base) + list(hyb)}
+    recs = {}
+
+    for seed in seeds:
+        grn_state = None
+        for name in base:                       # MLP, LSTM, GRN
+            model, _, seconds = train.train_torch(
+                f"{name}_f{tag}_s{seed}", base[name](), Xfit, yfit, Xval,
+                yval, train.LR, results_dir=None, seed=seed)
+            p = train.to_price(train.predict_torch(model, Xte),
+                               data["y_scaler"], close_te)
+            seed_preds[name].append(p)
+            recs[name] = {"name": name, "n_params": train.count_parameters(model),
+                          "train_seconds": seconds}
+            if name == "GRN":
+                grn_state = {k: v.detach().clone()
+                             for k, v in model.stack.state_dict().items()}
+        for name in hyb:                        # Hybrid-GRN-MLP, Hybrid-GRN-LSTM
+            model = hyb[name]()
+            if grn_state is not None:
+                model.grn_stack.load_state_dict(grn_state)  # A1 warm start
+            model, _, seconds = train.train_torch(
+                f"{name}_f{tag}_s{seed}", model, Xfit, yfit, Xval, yval,
+                train.LR, results_dir=None, seed=seed,
+                freeze_modules=(model.grn_stack,),
+                freeze_epochs=HYBRID_FREEZE_EPOCHS,
+                group_lr=((model.grn_stack, 1e-4),))
+            p = train.to_price(train.predict_torch(model, Xte),
+                               data["y_scaler"], close_te)
+            seed_preds[name].append(p)
+            recs[name] = {"name": name, "n_params": train.count_parameters(model),
+                          "train_seconds": seconds}
+
+    return [(recs[name], np.mean(seed_preds[name], axis=0))
+            for name in list(base) + list(hyb)]
 
 
 # ---------------------------------------------------------------------------
@@ -164,19 +201,14 @@ def run_walkforward(df: pd.DataFrame, results_dir: Path = WF_DIR,
             dates_te = df["Date"].iloc[n_train:end]
             actual = df[PRICE_TARGET].iloc[n_train:end].values
 
-            # ARIMA (shared), trees, base neural, hybrids — same fold rows.
+            # ARIMA (shared), trees, then ALL neural (base + hybrids) with
+            # 3-seed averaging and hybrid GRN pretraining — same fold rows.
             preds = [("ARIMA", arima_pred)]
             for rec, p in run_fold_trees(df, features, data, end, n_train,
                                          n_fit, dates_te, actual):
                 preds.append((rec["name"], p))
             for rec, p in run_fold_neural(df, data, end, n_train, n_fit,
                                           dates_te, actual,
-                                          train.base_neural_registry,
-                                          len(variables), k):
-                preds.append((rec["name"], p))
-            for rec, p in run_fold_neural(df, data, end, n_train, n_fit,
-                                          dates_te, actual,
-                                          train.hybrid_registry,
                                           len(variables), k):
                 preds.append((rec["name"], p))
 

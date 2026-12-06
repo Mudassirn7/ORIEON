@@ -117,14 +117,30 @@ def to_price(scaled_delta, y_scaler, close_today):
 # ---------------------------------------------------------------------------
 def train_torch(name: str, model: torch.nn.Module, Xfit, yfit, Xval, yval,
                 lr: float, results_dir: Path | None = RESULTS_DIR,
-                epochs: int = EPOCHS, wd: float = WEIGHT_DECAY):
+                epochs: int = EPOCHS, wd: float = WEIGHT_DECAY,
+                freeze_modules: tuple = (), freeze_epochs: int = 0,
+                group_lr: tuple = (), seed: int = SEED):
     """AdamW, MSE on the scaled delta target, clip 1.0, up to `epochs` epochs
     with early stopping on validation MSE (patience 10). The
     best-validation-epoch weights are restored, used, and saved.
-    Test data is never touched. results_dir=None skips saving."""
+    Test data is never touched. results_dir=None skips saving.
+
+    Hybrid improvements (A1/A2):
+      freeze_modules + freeze_epochs: keep those sub-modules frozen for the
+      first `freeze_epochs` epochs (pretrained GRN warm start), then unfreeze.
+      group_lr: tuple of (module, lr) — discriminative learning rates after
+      unfreezing (e.g. GRN branch 1e-4, head 1e-3)."""
     set_seed()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
     model = model.to(DEVICE)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+    for m in freeze_modules:
+        for p in m.parameters():
+            p.requires_grad = False
+    unfrozen = not freeze_modules
+    opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+                            lr=lr, weight_decay=wd)
     loss_fn = torch.nn.MSELoss()
 
     ds = TensorDataset(torch.from_numpy(Xfit), torch.from_numpy(yfit))
@@ -135,6 +151,27 @@ def train_torch(name: str, model: torch.nn.Module, Xfit, yfit, Xval, yval,
     best_val, best_epoch, best_state, wait = np.inf, 0, None, 0
     t0 = time.perf_counter()
     for epoch in range(epochs):
+        # A1/A2: unfreeze pretrained GRN after freeze_epochs, switch to
+        # discriminative learning rates (GRN branch slow, heads fast).
+        if not unfrozen and epoch >= freeze_epochs:
+            for m in freeze_modules:
+                for p in m.parameters():
+                    p.requires_grad = True
+            if group_lr:
+                grouped = [p for m, _ in group_lr for p in m.parameters()]
+                grouped_ids = {id(p) for p in grouped}
+                rest = [p for p in model.parameters()
+                        if id(p) not in grouped_ids]
+                params = [{"params": [p for p in m.parameters()], "lr": g}
+                          for m, g in group_lr]
+                if rest:
+                    params.append({"params": rest, "lr": lr})
+                opt = torch.optim.AdamW(params, weight_decay=wd)
+            else:
+                opt = torch.optim.AdamW(model.parameters(), lr=lr,
+                                        weight_decay=wd)
+            unfrozen = True
+            print(f"  [{name}] unfroze pretrained branch at epoch {epoch + 1}")
         model.train()
         total, nb = 0.0, 0
         for xb, yb in loader:
@@ -337,6 +374,51 @@ def train_neural(ctx, registry, results_dir: Path):
         print(f"[neural] training {name} (lr={LR}, max epochs={EPOCHS}) ...")
         model, _, seconds = train_torch(name, build(), Xfit, yfit, Xval, yval,
                                         LR, results_dir)
+        records.append(_finish_neural(name, model, seconds, Xte,
+                                      ctx["dates_te"], ctx["actual"],
+                                      data["y_scaler"], ctx["close_te"],
+                                      results_dir))
+    return records
+
+
+def load_grn_pretrain(model: torch.nn.Module, results_dir: Path) -> bool:
+    """A1: load the standalone GRN's pretrained stack weights into the
+    hybrid's GRN branch (results/<exp>/GRN.pt written by File 1)."""
+    pt = Path(results_dir) / "GRN.pt"
+    if not pt.exists():
+        return False
+    state = torch.load(pt, map_location="cpu", weights_only=True)
+    stack_state = {k.replace("stack.", "", 1): v
+                   for k, v in state.items() if k.startswith("stack.")}
+    if not stack_state:
+        return False
+    model.grn_stack.load_state_dict(stack_state)
+    return True
+
+
+def train_hybrids(ctx, results_dir: Path, freeze_epochs: int = 10):
+    """File 2 hybrids with improvement A1+A2: GRN branch is initialized from
+    the pretrained standalone GRN, frozen for `freeze_epochs` epochs, then
+    fine-tuned with a smaller lr (1e-4) while heads keep lr=1e-3."""
+    data, n_fit, n_train = ctx["data"], ctx["n_fit"], ctx["n_train"]
+    Xfit = data["X_scaled"][:n_fit]
+    yfit = data["y_scaled"][:n_fit]
+    Xval = data["X_scaled"][n_fit:n_train]
+    yval = data["y_scaled"][n_fit:n_train]
+    Xte = data["X_scaled"][n_train:]
+    records = []
+    for name, build in hybrid_registry(ctx["n_vars"]):
+        print(f"[neural] training {name} (pretrained GRN, freeze "
+              f"{freeze_epochs} ep, GRN lr=1e-4) ...")
+        model = build()
+        if load_grn_pretrain(model, results_dir):
+            print(f"  [{name}] loaded pretrained GRN stack from GRN.pt")
+        else:
+            print(f"  [{name}] WARNING: GRN.pt not found, cold start")
+        model, _, seconds = train_torch(
+            name, model, Xfit, yfit, Xval, yval, LR, results_dir,
+            freeze_modules=(model.grn_stack,), freeze_epochs=freeze_epochs,
+            group_lr=((model.grn_stack, 1e-4),))
         records.append(_finish_neural(name, model, seconds, Xte,
                                       ctx["dates_te"], ctx["actual"],
                                       data["y_scaler"], ctx["close_te"],

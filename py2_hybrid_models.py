@@ -55,8 +55,9 @@ def main() -> None:
             df[[prepare_data.DELTA_TARGET]]).astype("float32").ravel()
 
         # 1-2. Hybrids: Hybrid-GRN-MLP first, then Hybrid-GRN-LSTM.
-        hybrid_records = train.train_neural(ctx, train.hybrid_registry,
-                                            exp_dir)
+        # Improvement A1+A2: GRN branch pretrained from File 1's GRN.pt,
+        # frozen for 10 epochs, then fine-tuned at lr=1e-4.
+        hybrid_records = train.train_hybrids(ctx, exp_dir)
 
         # Merge File 1 base records + hybrid records -> per-experiment table
         # with the DM test vs Hybrid-GRN-MLP.
